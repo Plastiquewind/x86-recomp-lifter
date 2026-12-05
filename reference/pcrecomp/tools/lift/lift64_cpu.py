@@ -43,10 +43,11 @@ funcs.txt lines: "0xADDR  size  name" (an IDA/Ghidra export).
 """
 import sys
 import re
+from types import SimpleNamespace
 
 from capstone import Cs, CS_ARCH_X86, CS_MODE_64
 from capstone.x86 import (
-    X86_OP_REG, X86_OP_IMM, X86_OP_MEM, X86_REG_RIP,
+    X86_OP_REG, X86_OP_IMM, X86_OP_MEM, X86_REG_RIP, X86_REG_XMM16,
 )
 
 # One source of truth for the SSE semantics and the TODO shape. These tables are
@@ -178,6 +179,11 @@ PACKED_MINMAX = {
 # select. Capstone spells the predicate into the mnemonic, as it does for the
 # scalar forms.
 PACKED_CMP_RE = re.compile(r'^cmp(%s)(ps|pd)$' % '|'.join(SSE_CMP_PRED))
+# VEX FMA3: vfmadd, vfmsub, vfnmadd and vfnmsub in 132/213/231 order, scalar or packed, single or double.
+VEX_FMA_RE = re.compile(r'^vfn?m(add|sub)(132|213|231)(ss|sd|ps|pd)$')
+# A VEX three-operand form computes into this scratch register (xmm16) and copies it back, so the destination can
+# alias a source; cpu64.h declares the extra slot.
+VEX_SCRATCH = 16
 
 SSE64_EXTRA = (
     frozenset(PACKED_ARITH) | frozenset(PACKED_MINMAX)
@@ -287,6 +293,22 @@ SSE64_MNEMONICS = (SSE_MNEMONICS | SSE64_EXTRA
                    | frozenset(PLANE) | frozenset(PSAT) | frozenset(PCMP)
                    | frozenset(PMINMAX) | frozenset(PSHUF) | PINTEGER_MISC
                    | SSE64_MOV128)
+
+
+class _NoBndInsn:
+    """An instruction with its MPX BND prefix taken off the mnemonic. BND only adds a bounds check that this runtime
+    does not model, so the branch or return underneath is what gets lifted."""
+
+    def __init__(self, ins):
+        self._ins = ins
+        self.mnemonic = ins.mnemonic[4:]
+
+    def __getattr__(self, name):
+        return getattr(self._ins, name)
+
+
+def strip_bnd(insns):
+    return [_NoBndInsn(i) if i.mnemonic.startswith('bnd ') else i for i in insns]
 
 
 class Lifter:
@@ -1000,6 +1022,73 @@ class Lifter:
         return [_todo(ea, 'sse %s %s' % (m, insn.op_str))]
 
     # ---- per-instruction translation --------------------------------------
+    def _as_sse(self, insn, operands=None):
+        """The SSE form of a VEX instruction: the same address and operands, the mnemonic without its v."""
+        return SimpleNamespace(mnemonic=insn.mnemonic[1:],
+                               operands=insn.operands if operands is None else operands,
+                               address=insn.address, size=insn.size, op_str=insn.op_str)
+
+    def is_vex(self, insn):
+        m = insn.mnemonic
+        if m == 'vzeroupper':
+            return True
+        if any(op.type == X86_OP_REG and self.rname(op.reg).startswith('ymm') for op in insn.operands):
+            return False
+        if VEX_FMA_RE.match(m):
+            return True
+        return self.is_sse(self._as_sse(insn))
+
+    def vex(self, insn):
+        m = insn.mnemonic
+        ops = insn.operands
+        if m == 'vzeroupper':
+            # The upper halves of the ymm registers are not modelled, so there is nothing to clear.
+            return ['/* vzeroupper: upper halves not modelled */']
+        if VEX_FMA_RE.match(m):
+            return self.vex_fma(insn)
+        if len(ops) == 2:
+            return self.sse(self._as_sse(insn))
+        if len(ops) != 3 or not self._is_xmm(ops[0]) or not self._is_xmm(ops[1]):
+            return [_todo(insn.address, '%s %s' % (m, insn.op_str))]
+        scratch = SimpleNamespace(type=X86_OP_REG, reg=X86_REG_XMM16, size=16)
+        body = self.sse(self._as_sse(insn, [scratch, ops[2]]))
+        return (['c->xmm[%d] = c->xmm[%d];' % (VEX_SCRATCH, self._xi(ops[1]))]
+                + body
+                + ['c->xmm[%d] = c->xmm[%d];' % (self._xi(ops[0]), VEX_SCRATCH)])
+
+    def vex_fma(self, insn):
+        m = insn.mnemonic
+        neg_mul = m.startswith('vfn')
+        sub = VEX_FMA_RE.match(m).group(1) == 'sub'
+        order, width = VEX_FMA_RE.match(m).group(2, 3)
+        d, s1, s2 = insn.operands
+        if not self._is_xmm(d) or not self._is_xmm(s1):
+            return [_todo(insn.address, '%s %s' % (m, insn.op_str))]
+        wide = width in ('sd', 'pd')
+        ctype, fn = ('double', 'fma') if wide else ('float', 'fmaf')
+        fld = 'f64' if wide else 'f32'
+        k = self._xi(d)
+        # Intel's operand order: the destination is src1 in 132 and 213, the multiplicand of 231 is src2.
+        # Each form is x*y + z with the sign of the product and of the addend chosen by the mnemonic.
+        x, y, z = {'132': ('A', 'C', 'B'), '213': ('B', 'A', 'C'), '231': ('B', 'C', 'A')}[order]
+        def signed(v, neg):
+            return '-%s' % v if neg else v
+        def call(names):
+            a, b, c = (signed(names[x], neg_mul), names[y], signed(names[z], sub))
+            return '%s(%s, %s, %s)' % (fn, a, b, c)
+        if width in ('ss', 'sd'):
+            read = self._sd if wide else self._ss
+            names = {'A': '_a', 'B': '_b', 'C': '_c'}
+            return ['{ %s _a = c->xmm[%d].%s[0], _b = %s, _c = %s;'
+                    ' c->xmm[%d].%s[0] = %s; }'
+                    % (ctype, k, fld, read(insn, s1), read(insn, s2), k, fld, call(names))]
+        lanes = 2 if wide else 4
+        names = {'A': '_a.%s[_i]' % fld, 'B': '_b.%s[_i]' % fld, 'C': '_c.%s[_i]' % fld}
+        return ['{ XMM _a = c->xmm[%d], _b = %s, _c = %s;'
+                ' for (int _i = 0; _i < %d; _i++) c->xmm[%d].%s[_i] = %s; }'
+                % (k, self._xm(insn, s1), self._xm(insn, s2), lanes, k, fld, call(names))]
+
+
     def translate(self, insn, labels):
         m = insn.mnemonic
         ops = insn.operands
@@ -1029,6 +1118,9 @@ class Lifter:
         # so they cannot fall through into a same-named integer handler.
         if m[0] == 'f' and m not in ('fs',):
             return [_todo(ea, '%s %s (x87 not modelled)' % (m, insn.op_str))]
+
+        if m.startswith('v') and self.is_vex(insn):
+            return self.vex(insn)
 
         if self.is_sse(insn):
             return self.sse(insn)
@@ -1182,6 +1274,24 @@ class Lifter:
 
         # ---- sign-extension of the accumulator ----
         # Four mnemonics, three widths, and the names do not say which is which.
+        if m in ('lfence', 'mfence', 'sfence'):
+            return ['recomp_fence();']
+        if m in ('ldmxcsr', 'vldmxcsr'):
+            return ['c->mxcsr = rd32(%s);' % self.addr_expr(insn, ops[0])]
+        if m in ('stmxcsr', 'vstmxcsr'):
+            return ['wr32(%s, c->mxcsr);' % self.addr_expr(insn, ops[0])]
+        if m in ('rcl', 'rcr'):
+            d = ops[0]
+            cnt = self.src(insn, ops[1]) if len(ops) > 1 else '1'
+            fn = 'op_rcl' if m == 'rcl' else 'op_rcr'
+            return [self.dst_write(insn, d, '%s(c, %s, %s, %d)'
+                                   % (fn, self._read_dst(insn, d), cnt, d.size))]
+        if m == 'xgetbv':
+            return ['SET32(c->rax, (uint32_t)RECOMP_XCR0); SET32(c->rdx, (uint32_t)(RECOMP_XCR0 >> 32));']
+        if m == 'bswap':
+            d = ops[0]
+            return [self.dst_write(insn, d, 'bswap%d(%s)' % (8 * d.size, self._read_dst(insn, d)))]
+
         if m == 'cdqe':     # eax -> rax, sign extended
             return ['SET64(c->rax, (uint64_t)(int64_t)(int32_t)R32(c->rax));']
         if m == 'cqo':      # rax -> rdx:rax
@@ -1537,7 +1647,7 @@ class Lifter:
 
     def lift_function(self, code, start, name=None):
         self.jumptables = {}
-        insns = list(self.md.disasm(code, start))
+        insns = strip_bnd(self.md.disasm(code, start))
         end = start + len(code)
 
         # An extent that ends mid-instruction: read the few extra bytes that
@@ -1550,7 +1660,7 @@ class Lifter:
                     extra = self.read_va(tail, (end - tail) + 15)
                 except Exception:
                     extra = b''
-                for ins in self.md.disasm(extra, tail):
+                for ins in strip_bnd(self.md.disasm(extra, tail)):
                     if ins.address >= end:
                         break
                     insns.append(ins)

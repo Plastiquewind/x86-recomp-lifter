@@ -113,8 +113,18 @@ UNDEFINED_FLAGS = {
     'rol': AF, 'ror': AF, 'rcl': AF, 'rcr': AF,
     # BT and friends define CF and leave the rest undefined.
     'bt': OF | SF | AF | PF_, 'bts': OF | SF | AF | PF_,
-    'btr': OF | SF | AF | PF_, 'btc': OF | SF | AF | PF_,
 }
+
+# OF after a shift or rotate is defined only for a count of 1; the count in CL or an immediate other than 1 leaves it
+# undefined. The operand text tells the two apart (capstone prints the D1 form as "..., 1").
+COUNT_SHIFTS = {'shl', 'sal', 'shr', 'sar', 'rol', 'ror', 'rcl', 'rcr'}
+
+
+def undefined_flags(mn, ops):
+    undef = UNDEFINED_FLAGS.get(mn, 0)
+    if mn in COUNT_SHIFTS and not ops.rstrip().endswith(', 1'):
+        undef |= OF
+    return undef
 
 
 def reg_index(name):
@@ -181,8 +191,8 @@ def classify(md, insn):
     return (True, basem, idxm, mdisp)
 
 
-def collect_corpus(pe, funcs, want):
-    """Sample distinct instruction encodings from the real binary."""
+def collect_corpus(pe, funcs, want, only_vex=False):
+    """Sample distinct instruction encodings from the real binary; only_vex keeps the VEX-encoded ones."""
     data = open(pe, 'rb').read()
     b, soi, secs = lift64_cpu._pe_sections(data)
     lift64_cpu.IMAGE_BASE = b
@@ -211,6 +221,8 @@ def collect_corpus(pe, funcs, want):
             continue
         for ins in md.disasm(code, va):
             m = ins.mnemonic
+            if only_vex and not m.startswith('v'):
+                continue
             if m.split()[-1] in SKIP_MNEMONICS or m in SKIP_MNEMONICS:
                 continue
             if m.startswith('j') or m.startswith('loop') or m[0] == 'f':
@@ -276,6 +288,8 @@ def build_harness(outdir, cases, lifter):
     src.append('#include <windows.h>')
     src.append('')
     src.append('int64_t g_image_delta = 0;')
+    src.append('uint8_t *recomp_guest_base = 0;')
+    src.append('uint8_t *recomp_gs_base = 0;')
     # The lifted body ends in a fall-through dispatch, which for a single
     # instruction means "the next instruction", and there is none. Both are
     # no-ops here; reaching them is not a failure.
@@ -307,7 +321,7 @@ def build_harness(outdir, cases, lifter):
         src.append('  { "%s", "%s", b_%05d, %d, %s, %d, 0x%Xu, 0x%Xu, 0x%Xu, %d },'
                    % (mn, esc, idx, len(enc), name,
                       1 if mn in APPROX_MNEMONICS else 0,
-                      UNDEFINED_FLAGS.get(mn.split()[-1], 0), bm, im,
+                      undefined_flags(mn, ops), bm, im,
                       (-dsp) & 15))
     src.append('};')
     src.append('static const int ncases = %d;' % len(table))
@@ -580,6 +594,8 @@ def main():
     argv = sys.argv[1:]
     count = 4000
     keep = False
+    only_vex = '--vex' in argv
+    argv = [a for a in argv if a != '--vex']
     if '--count' in argv:
         i = argv.index('--count')
         count = int(argv[i + 1])
@@ -595,7 +611,7 @@ def main():
     rng = random.Random(1234567)      # fixed seed: a flaky corpus is not a test
 
     print('[*] sampling instruction encodings from %s' % os.path.basename(pe))
-    base, soi, read_va, cases = collect_corpus(pe, funcs, count)
+    base, soi, read_va, cases = collect_corpus(pe, funcs, count, only_vex=only_vex)
     print('[*] %d distinct encodings' % len(cases))
 
     lifter = Lifter(image_size=soi, read_va=None, image_base=base)
@@ -627,7 +643,7 @@ def main():
                 '\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul 2>&1\r\n')
         f.write('cd /d "%s"\r\n' % outdir)
         f.write('ml64 /nologo /c difftest64.asm >build.log 2>&1 || exit /b 1\r\n')
-        f.write('cl /nologo /Od /W3 dtmain.c difftest64.obj /Fe:difftest64.exe '
+        f.write('cl /nologo /std:c11 /Od /W3 dtmain.c difftest64.obj /Fe:difftest64.exe '
                 '>>build.log 2>&1 || exit /b 1\r\n')
     r = subprocess.run(['cmd', '/c', bat], capture_output=True, text=True)
     log = os.path.join(outdir, 'build.log')
