@@ -195,6 +195,55 @@ static inline void fpu_free(CPU *c, int i) { c->fpu_tag[fpu_phys(c, i)] = 0; }
 
 static inline void fpu_clear_exceptions(CPU *c) { c->fpu_sw &= (uint16_t)~FPU_EXC_MASK; }
 
+/* FXSAVE / FXRSTOR: the 512-byte image of the x87, MXCSR and XMM state. Code saves it around work that changes
+ * the rounding or flush-to-zero bits (an audio mixer's thread) and restores it after; the registers are doubles here,
+ * so ST(i) goes through the 80-bit layout the image has. */
+static inline void fpu_ext80_store(uint64_t a, double v)
+{
+    uint64_t b; memcpy(&b, &v, 8);
+    uint16_t sign = (uint16_t)((b >> 48) & 0x8000u), e = (uint16_t)((b >> 52) & 0x7FF);
+    uint64_t f = b & 0xFFFFFFFFFFFFFull, mant;
+    uint16_t ex;
+    if (e == 0 && f == 0) { mant = 0; ex = 0; }
+    else if (e == 0x7FF) { mant = 0x8000000000000000ull | (f << 11); ex = 0x7FFF; }
+    else if (e == 0) {                                   /* a double denormal is a normal extended number */
+        int sh = 0; while (!(f & (1ull << 52))) { f <<= 1; sh++; }
+        mant = f << 11; ex = (uint16_t)(15360 + 1 - sh);
+    } else { mant = 0x8000000000000000ull | (f << 11); ex = (uint16_t)(e - 1023 + 16383); }
+    wr64(a, mant); wr16(a + 8, (uint16_t)(sign | ex));
+}
+static inline double fpu_ext80_load(uint64_t a)
+{
+    uint64_t mant = rd64(a); uint16_t se = rd16(a + 8);
+    int ex = se & 0x7FFF;
+    double v;
+    if (ex == 0x7FFF) { uint64_t b = 0x7FF0000000000000ull | ((mant << 1) >> 12); memcpy(&v, &b, 8); }
+    else v = ldexp((double)mant, ex - 16383 - 63);
+    return (se & 0x8000) ? -v : v;
+}
+static inline void cpu_fxsave(CPU *c, uint64_t a)
+{
+    memset(recomp_host(a), 0, 512);
+    wr16(a, c->fpu_cw ? c->fpu_cw : 0x027F);
+    wr16(a + 2, c->fpu_sw);
+    uint8_t tags = 0;
+    for (int p = 0; p < 8; p++) if (c->fpu_tag[p]) tags |= (uint8_t)(1u << p);
+    memcpy(recomp_host(a + 4), &tags, 1);
+    wr32(a + 24, c->mxcsr ? c->mxcsr : 0x1F80);
+    wr32(a + 28, 0xFFFF);                                /* MXCSR_MASK */
+    for (int i = 0; i < 8; i++) fpu_ext80_store(a + 32 + 16ull * (uint64_t)i, c->st[(fpu_top(c) + i) & 7]);
+    for (int i = 0; i < 16; i++) memcpy(recomp_host(a + 160 + 16ull * (uint64_t)i), &c->xmm[i], 16);
+}
+static inline void cpu_fxrstor(CPU *c, uint64_t a)
+{
+    c->fpu_cw = rd16(a);
+    c->fpu_sw = rd16(a + 2);
+    uint8_t tags; memcpy(&tags, recomp_host(a + 4), 1);
+    for (int p = 0; p < 8; p++) c->fpu_tag[p] = (uint8_t)((tags >> p) & 1);
+    c->mxcsr = rd32(a + 24);
+    for (int i = 0; i < 8; i++) c->st[(fpu_top(c) + i) & 7] = fpu_ext80_load(a + 32 + 16ull * (uint64_t)i);
+    for (int i = 0; i < 16; i++) memcpy(&c->xmm[i], recomp_host(a + 160 + 16ull * (uint64_t)i), 16);
+}
 static inline void fpu_init(CPU *c)
 {
     memset(c->st, 0, sizeof c->st);

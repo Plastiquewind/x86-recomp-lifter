@@ -309,7 +309,11 @@ PINTEGER_MISC = frozenset({
     'pmovmskb', 'pslldq', 'psrldq', 'pextrw', 'pinsrw', 'pshufb',
 })
 
-SSE64_MNEMONICS = (SSE_MNEMONICS | SSE64_EXTRA
+# SSE3's horizontal and duplicating forms, and SSE2's pmuludq: FMOD's mixer uses them once cpuid reports SSE3.
+SSE3_EXTRA = frozenset({'haddps', 'hsubps', 'haddpd', 'hsubpd', 'addsubps', 'addsubpd',
+                        'movsldup', 'movshdup', 'movddup', 'pmuludq'})
+
+SSE64_MNEMONICS = (SSE_MNEMONICS | SSE64_EXTRA | SSE3_EXTRA
                    | frozenset(PUNPCK) | frozenset(PACK) | frozenset(PSHIFT)
                    | frozenset(PLANE) | frozenset(PSAT) | frozenset(PCMP)
                    | frozenset(PMINMAX) | frozenset(PSHUF) | frozenset(PMOV)
@@ -818,8 +822,9 @@ class Lifter:
                     % (self._xm(insn, d), self._xm(insn, s), ops[2].imm & 0xFF)]
 
         # ---- compares that write a mask ----
+        # SSE_CMP_RE also matches the packed forms (lift32 shares it): those are handled below, every lane.
         mm = SSE_CMP_RE.match(m)
-        if mm:
+        if mm and mm.group(2) in ('ss', 'sd'):
             pred, width = mm.group(1), mm.group(2)
             wide = width == 'sd'
             rd_ = self._sd if wide else self._ss
@@ -881,6 +886,51 @@ class Lifter:
             return ['{ XMM _d = c->xmm[%d], _s = %s;'
                     ' c->xmm[%d].u64[0] = _d.u64[%d]; c->xmm[%d].u64[1] = _s.u64[%d]; }'
                     % (n, self._xm(insn, s), n, i, n, i)]
+
+        # ---- SSE3 horizontal, alternating and duplicating forms; SSE2 pmuludq ----
+        #
+        # The horizontal forms pair neighbours: the destination's pairs fill the low result lanes, the source's the
+        # high ones. Both inputs are copied first, so a source that is the destination reads the old value.
+        if m in ('haddps', 'hsubps'):
+            n, op = self._xi(d), '+' if m == 'haddps' else '-'
+            return ['{ XMM _d = c->xmm[%d], _s = %s;'
+                    ' c->xmm[%d].f32[0] = _d.f32[0] %s _d.f32[1]; c->xmm[%d].f32[1] = _d.f32[2] %s _d.f32[3];'
+                    ' c->xmm[%d].f32[2] = _s.f32[0] %s _s.f32[1]; c->xmm[%d].f32[3] = _s.f32[2] %s _s.f32[3]; }'
+                    % (n, self._xm(insn, s), n, op, n, op, n, op, n, op)]
+        if m in ('haddpd', 'hsubpd'):
+            n, op = self._xi(d), '+' if m == 'haddpd' else '-'
+            return ['{ XMM _d = c->xmm[%d], _s = %s;'
+                    ' c->xmm[%d].f64[0] = _d.f64[0] %s _d.f64[1]; c->xmm[%d].f64[1] = _s.f64[0] %s _s.f64[1]; }'
+                    % (n, self._xm(insn, s), n, op, n, op)]
+        if m == 'addsubps':
+            n = self._xi(d)
+            return ['{ XMM _d = c->xmm[%d], _s = %s;'
+                    ' c->xmm[%d].f32[0] = _d.f32[0] - _s.f32[0]; c->xmm[%d].f32[1] = _d.f32[1] + _s.f32[1];'
+                    ' c->xmm[%d].f32[2] = _d.f32[2] - _s.f32[2]; c->xmm[%d].f32[3] = _d.f32[3] + _s.f32[3]; }'
+                    % (n, self._xm(insn, s), n, n, n, n)]
+        if m == 'addsubpd':
+            n = self._xi(d)
+            return ['{ XMM _d = c->xmm[%d], _s = %s;'
+                    ' c->xmm[%d].f64[0] = _d.f64[0] - _s.f64[0]; c->xmm[%d].f64[1] = _d.f64[1] + _s.f64[1]; }'
+                    % (n, self._xm(insn, s), n, n)]
+        if m in ('movsldup', 'movshdup'):
+            n, k = self._xi(d), 0 if m == 'movsldup' else 1
+            return ['{ XMM _s = %s; c->xmm[%d].u32[0] = _s.u32[%d]; c->xmm[%d].u32[1] = _s.u32[%d];'
+                    ' c->xmm[%d].u32[2] = _s.u32[%d]; c->xmm[%d].u32[3] = _s.u32[%d]; }'
+                    % (self._xm(insn, s), n, k, n, k, n, k + 2, n, k + 2)]
+        if m == 'movddup':
+            n = self._xi(d)
+            if s.type == X86_OP_MEM:                                  # an 8-byte load: read no further
+                lo = 'rd64(%s)' % self.addr_expr(insn, s)
+            else:
+                lo = 'c->xmm[%d].u64[0]' % self._xi(s)
+            return ['{ uint64_t _q = %s; c->xmm[%d].u64[0] = _q; c->xmm[%d].u64[1] = _q; }' % (lo, n, n)]
+        if m == 'pmuludq':
+            n = self._xi(d)
+            return ['{ XMM _d = c->xmm[%d], _s = %s;'
+                    ' c->xmm[%d].u64[0] = (uint64_t)_d.u32[0] * _s.u32[0];'
+                    ' c->xmm[%d].u64[1] = (uint64_t)_d.u32[2] * _s.u32[2]; }'
+                    % (n, self._xm(insn, s), n, n)]
 
         if m in ('movmskps', 'movmskpd'):
             fn = 'sse_movmskps' if m == 'movmskps' else 'sse_movmskpd'
@@ -1023,6 +1073,16 @@ class Lifter:
             return self.vex256(insn)
         if VEX_FMA_RE.match(m):
             return self.vex_fma(insn) + self._clear_ymm_hi(ops[0])
+        if (len(ops) == 3 and ops[-1].type == X86_OP_IMM and (m[1:] in PSHIFT or m[1:] in ('pslldq', 'psrldq'))
+                and self._is_xmm(ops[0]) and self._is_xmm(ops[1])):
+            # vpsrld x, y, imm shifts y into x: the SSE form shifts its destination, so seed the scratch with y.
+            scratch = SimpleNamespace(type=X86_OP_REG, reg=X86_REG_XMM16, size=16)
+            return (['c->xmm[%d] = c->xmm[%d];' % (VEX_SCRATCH, self._xi(ops[1]))]
+                    + self.sse(self._as_sse(insn, [scratch, ops[2]]))
+                    + ['c->xmm[%d] = c->xmm[%d];' % (self._xi(ops[0]), VEX_SCRATCH)]
+                    + self._clear_ymm_hi(ops[0]))
+        if m in ('vcomiss', 'vcomisd', 'vucomiss', 'vucomisd'):
+            return self.sse(self._as_sse(insn))                     # flags only: no register is written
         if len(ops) <= 2 or (len(ops) == 3 and ops[-1].type == X86_OP_IMM):
             # A two-operand VEX form is its SSE form, and so is a three-operand one that ends in an immediate:
             # vpshufd, vroundps and vpextrw never had a second source register to encode.
@@ -1233,7 +1293,7 @@ class Lifter:
         # x87 shares no encoding space with the integer handlers, but a bare `f...` mnemonic would fall through to them,
         # so it is caught here first. The few forms a Win64 binary really executes are translated; the rest (all data
         # in this image) stay a trap, because executing jump-table bytes silently is worse than stopping.
-        if m[0] == 'f' and m not in ('fs',):
+        if m[0] == 'f' and m not in ('fs', 'fxsave', 'fxsave64', 'fxrstor', 'fxrstor64'):
             return self.fpu(insn)
 
         if m.startswith('v') and self.is_vex(insn):
@@ -1393,6 +1453,10 @@ class Lifter:
         # Four mnemonics, three widths, and the names do not say which is which.
         if m in ('lfence', 'mfence', 'sfence'):
             return ['recomp_fence();']
+        if m in ('fxsave', 'fxsave64'):
+            return ['cpu_fxsave(c, %s);' % self.addr_expr(insn, ops[0])]
+        if m in ('fxrstor', 'fxrstor64'):
+            return ['cpu_fxrstor(c, %s);' % self.addr_expr(insn, ops[0])]
         if m in ('ldmxcsr', 'vldmxcsr'):
             return ['c->mxcsr = rd32(%s);' % self.addr_expr(insn, ops[0])]
         if m in ('stmxcsr', 'vstmxcsr'):
