@@ -535,7 +535,17 @@ static inline void bitscan_undef_flags(CPU *c)
     c->cf = 0; c->of = 0; c->sf = 0; c->af = 0; c->pf = 0;
 }
 
-/* Interlocked operations on a guest address: the LOCK prefix of XADD and CMPXCHG. */
+/* Interlocked operations on a guest address: the LOCK prefix of XADD and CMPXCHG.
+ *
+ * A CMPXCHG that fails found a value another thread has not changed yet. A runtime that runs one guest thread at a
+ * time defines RECOMP_CONTENDED as the name of a function that lets the others run: a spin loop on CMPXCHG then
+ * makes progress instead of holding the CPU for ever. */
+#ifdef RECOMP_CONTENDED
+void RECOMP_CONTENDED(void);
+#define recomp_contended() RECOMP_CONTENDED()
+#else
+#define recomp_contended() ((void)0)
+#endif
 #if defined(_MSC_VER)
 #include <intrin.h>
 static inline uint32_t atomic_xadd32(uint64_t a, uint32_t v)
@@ -548,12 +558,16 @@ static inline uint64_t atomic_xadd64(uint64_t a, uint64_t v)
 }
 static inline uint32_t atomic_cmpxchg32(uint64_t a, uint32_t expected, uint32_t desired)
 {
-    return (uint32_t)_InterlockedCompareExchange((volatile long *)recomp_host(a), (long)desired, (long)expected);
+    uint32_t old = (uint32_t)_InterlockedCompareExchange((volatile long *)recomp_host(a), (long)desired, (long)expected);
+    if (old != expected) recomp_contended();
+    return old;
 }
 static inline uint64_t atomic_cmpxchg64(uint64_t a, uint64_t expected, uint64_t desired)
 {
-    return (uint64_t)_InterlockedCompareExchange64((volatile __int64 *)recomp_host(a), (__int64)desired,
-                                                   (__int64)expected);
+    uint64_t old = (uint64_t)_InterlockedCompareExchange64((volatile __int64 *)recomp_host(a), (__int64)desired,
+                                                           (__int64)expected);
+    if (old != expected) recomp_contended();
+    return old;
 }
 #else
 static inline uint32_t atomic_xadd32(uint64_t a, uint32_t v)
@@ -567,13 +581,15 @@ static inline uint64_t atomic_xadd64(uint64_t a, uint64_t v)
 static inline uint32_t atomic_cmpxchg32(uint64_t a, uint32_t expected, uint32_t desired)
 {
     uint32_t old = expected;
-    __atomic_compare_exchange_n((uint32_t *)recomp_host(a), &old, desired, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    if (!__atomic_compare_exchange_n((uint32_t *)recomp_host(a), &old, desired, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+        recomp_contended();
     return old;
 }
 static inline uint64_t atomic_cmpxchg64(uint64_t a, uint64_t expected, uint64_t desired)
 {
     uint64_t old = expected;
-    __atomic_compare_exchange_n((uint64_t *)recomp_host(a), &old, desired, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    if (!__atomic_compare_exchange_n((uint64_t *)recomp_host(a), &old, desired, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+        recomp_contended();
     return old;
 }
 #endif
