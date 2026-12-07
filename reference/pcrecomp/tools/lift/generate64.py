@@ -317,6 +317,13 @@ def main():
         i = argv.index('--split')
         split = int(argv[i + 1])
         del argv[i:i + 2]
+    # A call or jump to a literal address that is a catalogued entry becomes a direct C call of that entry's body.
+    # The lift writes every transfer as dispatch(c, 0x...), which the catalog closure below reads back; going
+    # through the dispatcher at run time costs a table lookup and an indirect branch per call, on every call the
+    # game makes. --dispatch-calls keeps the dispatcher for all of them (for comparing the two).
+    direct_calls = '--dispatch-calls' not in argv
+    if not direct_calls:
+        argv.remove('--dispatch-calls')
     if '--hle-base' in argv:
         global HLE_BASE
         i = argv.index('--hle-base')
@@ -500,6 +507,13 @@ def main():
         file_idx += 1
         chunk = []
 
+    emitted = frozenset(va for va, (size, _) in bounds.items() if size > 0)
+    LITERAL_RE = re.compile(r'\bdispatch(?:_jmp)?\(c, 0x([0-9A-Fa-f]+)ull\)')
+
+    def direct(match):
+        target = int(match.group(1), 16)
+        return 'L_%012X(c)' % target if target in emitted else match.group(0)
+
     for va in sorted(bounds):
         size, name = bounds[va]
         if size <= 0:
@@ -508,6 +522,8 @@ def main():
         body = bodies.get(va)
         if body is None:
             body = lift_one(va)
+        if direct_calls:
+            body = LITERAL_RE.sub(direct, body)
         if body.startswith('/* ERROR'):
             nerr += 1
         ntodo += body.count('RECOMP_TODO(')

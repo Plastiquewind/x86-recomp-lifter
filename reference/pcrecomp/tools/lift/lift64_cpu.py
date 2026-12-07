@@ -432,6 +432,8 @@ class Lifter:
             if sz == 4:
                 return 'rd_gs32(%s)' % off
             raise self._bad_size(insn, op, 'rd gs:')
+        if getattr(self, '_lock_mem', None) == sz:     # the memory operand of a locked RMW: see _locked_rmw
+            return '_lo'
         a = self.addr_expr(insn, op)
         if sz not in (1, 2, 4, 8):
             raise self._bad_size(insn, op, 'rd')
@@ -446,6 +448,8 @@ class Lifter:
             if sz == 4:
                 return 'wr_gs32(%s, (uint32_t)(%s));' % (off, val)
             raise self._bad_size(insn, op, 'wr gs:')
+        if getattr(self, '_lock_mem', None) == sz:
+            return '_ln = (uint%d_t)(%s);' % (sz * 8, val)
         a = self.addr_expr(insn, op)
         if sz not in (1, 2, 4, 8):
             raise self._bad_size(insn, op, 'wr')
@@ -1265,6 +1269,36 @@ class Lifter:
 
         return [_todo(insn.address, '%s %s (x87 form not modelled)' % (m, insn.op_str))]
 
+    # LOCK-prefixed read-modify-write forms that become a compare-and-swap loop. XADD and CMPXCHG of 4 and 8 bytes
+    # have their own single atomic below; XCHG with memory is atomic with or without the prefix.
+    LOCK_RMW = frozenset({'add', 'sub', 'and', 'or', 'xor', 'adc', 'sbb', 'inc', 'dec', 'neg', 'not',
+                          'bts', 'btr', 'btc'})
+
+    def _locked_rmw(self, insn, labels):
+        """A LOCK-prefixed read-modify-write on memory, made atomic.
+
+        Guest threads run in parallel, so `lock inc [rcx]` (a reference count) or `lock or [rax], 1` must not lose
+        another thread's update between its read and its write. The ordinary translation computes the new value from
+        `_lo`, the value read, and assigns it to `_ln`; the loop retries until the compare-and-swap finds memory still
+        holding `_lo`. Only flags and the memory operand are written, so a retry recomputes everything from scratch;
+        CF is restored first because ADC and SBB read it and the flag helpers overwrite it.
+        """
+        op = insn.operands[0]
+        sz = op.size
+        if sz not in (1, 2, 4, 8):
+            raise self._bad_size(insn, op, 'lock')
+        w = sz * 8
+        a = self.addr_expr(insn, op)
+        self._lock_mem = sz
+        try:
+            lines = self.translate(insn, labels)
+        finally:
+            self._lock_mem = None
+        return (['{ uint64_t _la = %s; uint8_t _lcf = c->cf; uint%d_t _lo, _ln;' % (a, w),
+                 '  do { c->cf = _lcf; _lo = atomic_ld%d(_la);' % w] +
+                ['    ' + line for line in lines] +
+                ['  } while (!atomic_cas%d(_la, _lo, _ln)); }' % w])
+
     def translate(self, insn, labels):
         m = insn.mnemonic
         ops = insn.operands
@@ -1273,6 +1307,9 @@ class Lifter:
 
         if m.startswith('lock '):
             m = m[5:]
+            if (getattr(self, '_lock_mem', None) is None and m in self.LOCK_RMW and ops
+                    and ops[0].type == X86_OP_MEM and self.seg_name(ops[0]) != 'gs'):
+                return self._locked_rmw(insn, labels)
 
         # An F3/F2 prefix is only a REP on a string instruction. On anything
         # else it is a hint, and the one that matters is `repz ret` (F3 C3) -
@@ -1488,6 +1525,13 @@ class Lifter:
 
         if m == 'xchg':
             d, s = two()
+            # XCHG with a memory operand is locked even without the prefix: spin locks are built on it.
+            mem, reg = (d, s) if d.type == X86_OP_MEM else (s, d)
+            if mem.type == X86_OP_MEM and self.seg_name(mem) != 'gs' and mem.size in (1, 2, 4, 8):
+                w = mem.size * 8
+                return ['{ uint%d_t _o = atomic_xchg%d(%s, (uint%d_t)(%s)); %s }'
+                        % (w, w, self.addr_expr(insn, mem), w, self.src(insn, reg),
+                           self.dst_write(insn, reg, '_o'))]
             return ['{ uint64_t _t = %s; %s %s }'
                     % (self._read_dst(insn, d),
                        self.dst_write(insn, d, self.src(insn, s)),

@@ -59,6 +59,9 @@ typedef struct CPU {
     uint16_t fpu_sw;
     uint16_t fpu_cw;
     uint8_t fpu_tag[8];
+    /* The runtime's own per-thread data (the host's dispatch cache), reached from the CPU it is handed without a
+     * thread-local lookup. Lifted code never touches it. */
+    void *host;
 } CPU;
 
 /* Set by the host: the host address of guest address 0, and the TEB of the running thread (gs:). */
@@ -641,6 +644,56 @@ static inline uint64_t atomic_cmpxchg64(uint64_t a, uint64_t expected, uint64_t 
         recomp_contended();
     return old;
 }
+#endif
+
+/* The other LOCK-prefixed read-modify-writes (lift64_cpu.py, _locked_rmw) become a loop: read, compute, and
+ * compare-and-swap until no other thread wrote in between. XCHG with memory is always locked. */
+#if defined(_MSC_VER)
+static inline uint8_t atomic_ld8(uint64_t a) { return *(volatile uint8_t *)recomp_host(a); }
+static inline uint16_t atomic_ld16(uint64_t a) { return *(volatile uint16_t *)recomp_host(a); }
+static inline uint32_t atomic_ld32(uint64_t a) { return *(volatile uint32_t *)recomp_host(a); }
+static inline uint64_t atomic_ld64(uint64_t a) { return *(volatile uint64_t *)recomp_host(a); }
+static inline int atomic_cas8(uint64_t a, uint8_t expected, uint8_t desired)
+{
+    return (uint8_t)_InterlockedCompareExchange8((volatile char *)recomp_host(a), (char)desired, (char)expected) == expected;
+}
+static inline int atomic_cas16(uint64_t a, uint16_t expected, uint16_t desired)
+{
+    return (uint16_t)_InterlockedCompareExchange16((volatile short *)recomp_host(a), (short)desired, (short)expected) == expected;
+}
+static inline int atomic_cas32(uint64_t a, uint32_t expected, uint32_t desired)
+{
+    return (uint32_t)_InterlockedCompareExchange((volatile long *)recomp_host(a), (long)desired, (long)expected) == expected;
+}
+static inline int atomic_cas64(uint64_t a, uint64_t expected, uint64_t desired)
+{
+    return (uint64_t)_InterlockedCompareExchange64((volatile __int64 *)recomp_host(a), (__int64)desired,
+                                                   (__int64)expected) == expected;
+}
+static inline uint8_t atomic_xchg8(uint64_t a, uint8_t v) { return (uint8_t)_InterlockedExchange8((volatile char *)recomp_host(a), (char)v); }
+static inline uint16_t atomic_xchg16(uint64_t a, uint16_t v) { return (uint16_t)_InterlockedExchange16((volatile short *)recomp_host(a), (short)v); }
+static inline uint32_t atomic_xchg32(uint64_t a, uint32_t v) { return (uint32_t)_InterlockedExchange((volatile long *)recomp_host(a), (long)v); }
+static inline uint64_t atomic_xchg64(uint64_t a, uint64_t v) { return (uint64_t)_InterlockedExchange64((volatile __int64 *)recomp_host(a), (__int64)v); }
+#else
+#define CPU64_ATOMIC_WIDTH(w)                                                                                       \
+static inline uint##w##_t atomic_ld##w(uint64_t a)                                                                  \
+{                                                                                                                   \
+    return __atomic_load_n((uint##w##_t *)recomp_host(a), __ATOMIC_RELAXED);                                        \
+}                                                                                                                   \
+static inline int atomic_cas##w(uint64_t a, uint##w##_t expected, uint##w##_t desired)                              \
+{                                                                                                                   \
+    return __atomic_compare_exchange_n((uint##w##_t *)recomp_host(a), &expected, desired, 0, __ATOMIC_SEQ_CST,      \
+                                       __ATOMIC_RELAXED);                                                           \
+}                                                                                                                   \
+static inline uint##w##_t atomic_xchg##w(uint64_t a, uint##w##_t v)                                                 \
+{                                                                                                                   \
+    return __atomic_exchange_n((uint##w##_t *)recomp_host(a), v, __ATOMIC_SEQ_CST);                                 \
+}
+CPU64_ATOMIC_WIDTH(8)
+CPU64_ATOMIC_WIDTH(16)
+CPU64_ATOMIC_WIDTH(32)
+CPU64_ATOMIC_WIDTH(64)
+#undef CPU64_ATOMIC_WIDTH
 #endif
 
 /* BSWAP. */
