@@ -34,7 +34,10 @@ Two things it does NOT do, both deliberate:
 This file also closes the catalog; see the note in main().
 
 Usage:
-  py -3.11 generate64.py <game.exe> <funcs.txt> <outdir> [--split N]
+  py -3.11 generate64.py <game.exe> <funcs.txt> <outdir> [--split N] [--hle-base ADDR]
+
+--hle-base: where this image's import sentinels start (default 0xE5E30000). Every image loaded into one process
+needs its own range, so the dispatcher can tell whose import a sentinel is.
 """
 
 import bisect
@@ -314,6 +317,11 @@ def main():
         i = argv.index('--split')
         split = int(argv[i + 1])
         del argv[i:i + 2]
+    if '--hle-base' in argv:
+        global HLE_BASE
+        i = argv.index('--hle-base')
+        HLE_BASE = int(argv[i + 1], 0)
+        del argv[i:i + 2]
     if len(argv) < 3:
         print(__doc__)
         raise SystemExit(2)
@@ -441,6 +449,10 @@ def main():
             if text_lo <= t < text_hi and t not in bounds and plausible_code(read_va, t):
                 targets.add(t)
         lf.lea_targets.clear()
+        for t in lf.table_targets:                      # switch arms outside the function that holds the jump
+            if text_lo <= t < text_hi and t not in bounds:
+                targets.add(t)
+        lf.table_targets.clear()
 
         known = set(bounds)
         starts = sorted(known)

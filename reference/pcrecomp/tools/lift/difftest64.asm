@@ -32,6 +32,10 @@ EXTERNDEF dt_code:QWORD
 ;   uint64_t flags;     128
 ;   uint64_t _pad;      136
 ;   XMM      xmm[16];   144   (16-byte aligned)
+;   XMM      ymm_hi[16]; 400  (the upper 128 bits of ymm0-15)
+;   uint64_t st[8];     656   (the x87 registers as doubles; st(0) first)
+;   uint16_t fpu_sw;    720
+;   uint16_t fpu_cw;    722
 G_RAX   EQU   0
 G_RCX   EQU   8
 G_RDX   EQU  16
@@ -50,10 +54,15 @@ G_R14   EQU 112
 G_R15   EQU 120
 G_FLAGS EQU 128
 G_XMM   EQU 144
+G_YMMHI EQU 400
+G_ST    EQU 656
+G_FPUSW EQU 720
+G_FPUCW EQU 722
 
 .DATA
         ALIGN 16
 host_xmm    OWORD 10 DUP(0)         ; xmm6..xmm15 are non-volatile on Win64
+host_fpucw  WORD  0
 
 .CODE
 
@@ -85,6 +94,10 @@ run_native PROC FRAME
         .pushreg r15
         .endprolog
 
+        ; The test owns the x87 stack while it runs, so keep the host's control word. x86-64 CRT code does not use
+        ; x87, but restoring it costs nothing and leaves the process as it was found.
+        fnstcw  WORD PTR [host_fpucw]
+
         movaps  OWORD PTR [host_xmm + 16*0], xmm6
         movaps  OWORD PTR [host_xmm + 16*1], xmm7
         movaps  OWORD PTR [host_xmm + 16*2], xmm8
@@ -114,6 +127,26 @@ run_native PROC FRAME
         movups  xmm14, OWORD PTR [dt_in + G_XMM + 16*14]
         movups  xmm15, OWORD PTR [dt_in + G_XMM + 16*15]
 
+        ; ---- the upper halves of the sixteen YMM registers ----
+        ; vinsertf128 is the only way to write bits 255:128 without disturbing the low half, which is exactly the
+        ; state a 256-bit instruction under test has to see. The source is 16-byte aligned in DTSTATE.
+        vinsertf128 ymm0,  ymm0,  OWORD PTR [dt_in + G_YMMHI + 16*0],  1
+        vinsertf128 ymm1,  ymm1,  OWORD PTR [dt_in + G_YMMHI + 16*1],  1
+        vinsertf128 ymm2,  ymm2,  OWORD PTR [dt_in + G_YMMHI + 16*2],  1
+        vinsertf128 ymm3,  ymm3,  OWORD PTR [dt_in + G_YMMHI + 16*3],  1
+        vinsertf128 ymm4,  ymm4,  OWORD PTR [dt_in + G_YMMHI + 16*4],  1
+        vinsertf128 ymm5,  ymm5,  OWORD PTR [dt_in + G_YMMHI + 16*5],  1
+        vinsertf128 ymm6,  ymm6,  OWORD PTR [dt_in + G_YMMHI + 16*6],  1
+        vinsertf128 ymm7,  ymm7,  OWORD PTR [dt_in + G_YMMHI + 16*7],  1
+        vinsertf128 ymm8,  ymm8,  OWORD PTR [dt_in + G_YMMHI + 16*8],  1
+        vinsertf128 ymm9,  ymm9,  OWORD PTR [dt_in + G_YMMHI + 16*9],  1
+        vinsertf128 ymm10, ymm10, OWORD PTR [dt_in + G_YMMHI + 16*10], 1
+        vinsertf128 ymm11, ymm11, OWORD PTR [dt_in + G_YMMHI + 16*11], 1
+        vinsertf128 ymm12, ymm12, OWORD PTR [dt_in + G_YMMHI + 16*12], 1
+        vinsertf128 ymm13, ymm13, OWORD PTR [dt_in + G_YMMHI + 16*13], 1
+        vinsertf128 ymm14, ymm14, OWORD PTR [dt_in + G_YMMHI + 16*14], 1
+        vinsertf128 ymm15, ymm15, OWORD PTR [dt_in + G_YMMHI + 16*15], 1
+
         ; ---- flags first: MOV does not disturb them, POPFQ would be undone ----
         push    QWORD PTR [dt_in + G_FLAGS]
         popfq
@@ -135,8 +168,27 @@ run_native PROC FRAME
         mov     r14, QWORD PTR [dt_in + G_R14]
         mov     r15, QWORD PTR [dt_in + G_R15]
 
+        ; ---- the x87 stack ----
+        ; FNINIT first so the previous trial's values and exceptions are gone, then the seeded control word. Only
+        ; st(0) and st(1) are loaded: a full stack would make the FLD case overflow rather than load, and two pushes
+        ; leave TOP = 6, which is the status word the seeds carry.
+        fninit
+        fldcw   WORD PTR [dt_in + G_FPUCW]
+        fld     QWORD PTR [dt_in + G_ST + 8]
+        fld     QWORD PTR [dt_in + G_ST + 0]
+
         ; ---- the instruction under test, assembled as <bytes> RET ----
         call    QWORD PTR [dt_code]
+
+        ; ---- capture the x87 state ----
+        ; The status word first: FST and FXCH below would change C1. FST leaves the stack alone; the FXCH pair reads
+        ; st(1) without disturbing it, so only st(0) and st(1) are captured - every translated form touches those.
+        fnstsw  WORD PTR [dt_out + G_FPUSW]
+        fnstcw  WORD PTR [dt_out + G_FPUCW]
+        fst     QWORD PTR [dt_out + G_ST + 0]
+        fxch    st(1)
+        fst     QWORD PTR [dt_out + G_ST + 8]
+        fxch    st(1)
 
         ; ---- capture, flags first, before anything can disturb them ----
         pushfq
@@ -175,6 +227,25 @@ run_native PROC FRAME
         movups  OWORD PTR [dt_out + G_XMM + 16*14], xmm14
         movups  OWORD PTR [dt_out + G_XMM + 16*15], xmm15
 
+        ; ---- capture the upper halves ----
+        ; vextractf128 leaves the register alone, so the fifteen registers stay as the instruction left them.
+        vextractf128 OWORD PTR [dt_out + G_YMMHI + 16*0],  ymm0,  1
+        vextractf128 OWORD PTR [dt_out + G_YMMHI + 16*1],  ymm1,  1
+        vextractf128 OWORD PTR [dt_out + G_YMMHI + 16*2],  ymm2,  1
+        vextractf128 OWORD PTR [dt_out + G_YMMHI + 16*3],  ymm3,  1
+        vextractf128 OWORD PTR [dt_out + G_YMMHI + 16*4],  ymm4,  1
+        vextractf128 OWORD PTR [dt_out + G_YMMHI + 16*5],  ymm5,  1
+        vextractf128 OWORD PTR [dt_out + G_YMMHI + 16*6],  ymm6,  1
+        vextractf128 OWORD PTR [dt_out + G_YMMHI + 16*7],  ymm7,  1
+        vextractf128 OWORD PTR [dt_out + G_YMMHI + 16*8],  ymm8,  1
+        vextractf128 OWORD PTR [dt_out + G_YMMHI + 16*9],  ymm9,  1
+        vextractf128 OWORD PTR [dt_out + G_YMMHI + 16*10], ymm10, 1
+        vextractf128 OWORD PTR [dt_out + G_YMMHI + 16*11], ymm11, 1
+        vextractf128 OWORD PTR [dt_out + G_YMMHI + 16*12], ymm12, 1
+        vextractf128 OWORD PTR [dt_out + G_YMMHI + 16*13], ymm13, 1
+        vextractf128 OWORD PTR [dt_out + G_YMMHI + 16*14], ymm14, 1
+        vextractf128 OWORD PTR [dt_out + G_YMMHI + 16*15], ymm15, 1
+
         ; ---- restore the host ----
         movaps  xmm6,  OWORD PTR [host_xmm + 16*0]
         movaps  xmm7,  OWORD PTR [host_xmm + 16*1]
@@ -187,6 +258,9 @@ run_native PROC FRAME
         movaps  xmm14, OWORD PTR [host_xmm + 16*8]
         movaps  xmm15, OWORD PTR [host_xmm + 16*9]
 
+        fninit                              ; empty the stack and restore the host control word
+        fldcw   WORD PTR [host_fpucw]
+
         pop     r15
         pop     r14
         pop     r13
@@ -195,6 +269,7 @@ run_native PROC FRAME
         pop     rsi
         pop     rbp
         pop     rbx
+        vzeroupper
         ret
 run_native ENDP
 

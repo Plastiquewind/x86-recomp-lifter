@@ -23,7 +23,23 @@ Scope, and why it is drawn here:
     working program never produces.
 
 Usage:
-  py -3.11 difftest64.py <game.exe> <funcs.txt> [--count N] [--keep]
+  py -3.11 difftest64.py <game.exe> <funcs.txt> [--count N] [--vex] [--only mn1,mn2]
+                         [--seeds N] [--trials N] [--keep] [--clang PATH]
+  py -3.11 difftest64.py --fprem-loop
+
+The harness is built with MSVC (cl and ml64, from the newest Visual Studio that vswhere reports). cpu64.h has two
+bodies for its packed operations: vector extensions for GCC and Clang, lane loops for any other compiler, and cl
+only ever sees the second. --clang PATH builds the C with that clang in cl mode instead (any clang works, an
+Android NDK's included, since vcvars64 supplies the Windows headers and libraries), which tests the vector bodies
+that the ARM64 build of a port compiles. Run it both ways after changing those helpers.
+
+The x87 forms are compared with the x87 stack seeded (st(0) = x, st(1) = y) and
+captured, because they are the one family whose operands are not GPRs. FPREM is
+the exception a single instruction cannot check: the hardware may stop after a
+partial reduction and report C2 = 1, which is a correct one-step result. The
+game loops until C2 clears, so --fprem-loop (fprem64_probe.c) runs that same loop
+on the real FPU and against the model, over huge exponent gaps, and compares the
+remainder both finally reach.
 """
 
 import os
@@ -51,6 +67,9 @@ SKIP_MNEMONICS = {
     'cpuid', 'rdtsc', 'syscall', 'sysret', 'in', 'out', 'nop',
     'sti', 'cli', 'ltr', 'str', 'verr', 'verw', 'sldt', 'lldt',
     'xlatb', 'ldmxcsr', 'stmxcsr', 'prefetcht0', 'prefetcht1', 'prefetchw',
+    # The VEX forms of the MXCSR load/store: testing them would set the host's rounding mode and flush-to-zero
+    # bits from a scratch buffer, and there is nothing to restore them from afterwards.
+    'vldmxcsr', 'vstmxcsr',
     'pause', 'wait', 'fwait',
     # DIV and IDIV raise #DE when the quotient does not fit or the divisor is
     # zero, and against a randomly seeded register file that is not an edge
@@ -79,6 +98,31 @@ EDGE_VALUES = [
     0x0000000000000080, 0x000000000000FFFF, 0x0000000000008000,
     0x00000000FFFFFFFE, 0xFFFFFFFF00000000, 0x0123456789ABCDEF,
 ]
+
+# x87 operand pairs for the inlined fmod: st(0) = x, st(1) = y. Finite normals, y != 0, and a frexp exponent gap
+# below 64, so one FPREM completes and clears C2. Silicon needs several passes for a larger gap; the remainder it
+# finally reaches is the same exact value the model returns at once, and that case is the dedicated loop probe's.
+X87_PAIRS = [
+    (1.0, 3.0), (-7.5, 2.0), (123456.789, 1000.0), (1e10, 3.0),
+    (5e-10, 1e-8), (0.0, 1.0), (2.0 ** -20, 1.0), (-1.0, 7.0),
+    (3.141592653589793, 0.5), (1e-300, 1e-299),
+]
+
+# Hand-assembled encodings for the x87 forms the game executes. The real FLD/FSTP in Game.dll address [rsp+..],
+# which this harness cannot aim (RSP is the host stack and is not modelled), so the same instruction with a modelled
+# base register stands in. The lifter's address path is covered by the integer corpus; what is new here is the x87
+# stack, so the operand source is irrelevant.
+X87_SYNTH = {
+    'fld':    [('fld', 'qword ptr [rax]', 'DD00'), ('fld', 'dword ptr [rax]', 'D900'),
+               ('fld', 'st(1)', 'D9C1')],
+    'fstp':   [('fstp', 'qword ptr [rax]', 'DD18'), ('fstp', 'dword ptr [rax]', 'D918'),
+               ('fstp', 'st(1)', 'DDD9')],
+    'ffree':  [('ffree', 'st(0)', 'DDC0'), ('ffree', 'st(7)', 'DDC7')],
+    'fnclex': [('fnclex', '', 'DBE2')],
+    'fnstsw': [('fnstsw', 'ax', 'DFE0')],
+    'fprem':  [('fprem', '', 'D9F8')],
+    'fprem1': [('fprem1', '', 'D9F5')],
+}
 
 # The modelled flags: CF PF AF ZF SF OF. Everything else in RFLAGS is either
 # reserved or belongs to the system, and the lifter does not claim them.
@@ -191,8 +235,29 @@ def classify(md, insn):
     return (True, basem, idxm, mdisp)
 
 
-def collect_corpus(pe, funcs, want, only_vex=False):
-    """Sample distinct instruction encodings from the real binary; only_vex keeps the VEX-encoded ones."""
+def vcvars64():
+    """vcvars64.bat of the newest Visual Studio with the C++ tools, as vswhere reports it; the 2022 Community path
+    when vswhere is missing."""
+    vswhere = os.path.join(os.environ.get('ProgramFiles(x86)', r'C:\Program Files (x86)'),
+                           'Microsoft Visual Studio', 'Installer', 'vswhere.exe')
+    if os.path.exists(vswhere):
+        r = subprocess.run([vswhere, '-latest', '-products', '*', '-requires',
+                            'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property', 'installationPath'],
+                           capture_output=True, text=True)
+        root = r.stdout.strip().splitlines()[0] if r.returncode == 0 and r.stdout.strip() else ''
+        if root:
+            return os.path.join(root, 'VC', 'Auxiliary', 'Build', 'vcvars64.bat')
+    return r'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat'
+
+
+def collect_corpus(pe, funcs, want, only_vex=False, only=None):
+    """Sample distinct instruction encodings from the real binary; only_vex keeps the VEX-encoded ones.
+
+    `only` is a set of mnemonics and means "every distinct encoding of exactly these forms": the scan then runs
+    over the whole catalogue and ignores `want`. That is how a newly implemented form is proven rather than
+    hoped-for - sampling a few thousand instructions out of millions almost never reaches the one CRT function
+    that contains a pcmpistri.
+    """
     data = open(pe, 'rb').read()
     b, soi, secs = lift64_cpu._pe_sections(data)
     lift64_cpu.IMAGE_BASE = b
@@ -221,11 +286,17 @@ def collect_corpus(pe, funcs, want, only_vex=False):
             continue
         for ins in md.disasm(code, va):
             m = ins.mnemonic
+            if only is not None and m not in only:
+                continue
             if only_vex and not m.startswith('v'):
                 continue
             if m.split()[-1] in SKIP_MNEMONICS or m in SKIP_MNEMONICS:
                 continue
-            if m.startswith('j') or m.startswith('loop') or m[0] == 'f':
+            if m.startswith('j') or m.startswith('loop'):
+                continue
+            # x87 is translated only for the handful of forms the game executes; the rest of the f* mnemonics in the
+            # image are data and would be a poor thing to seed an x87 reference from.
+            if m[0] == 'f' and m not in X87_SYNTH:
                 continue
             ok, bm, im, dsp = classify(md, ins)
             if not ok:
@@ -233,9 +304,19 @@ def collect_corpus(pe, funcs, want, only_vex=False):
             key = bytes(ins.bytes)
             if key not in seen:
                 seen[key] = (m, ins.op_str, bm, im, dsp)
-        if len(seen) >= want:
+        if only is None and len(seen) >= want:
             break
-    return b, soi, read_va, list(seen.items())[:want]
+    if only is not None:
+        # The real FLD/FSTP are RSP-based and rejected by classify, so the synthetic encodings are what make an
+        # `--only fld,fstp` run cover anything at all.
+        for mn in sorted(only):
+            for (_m, _opstr, hx) in X87_SYNTH.get(mn, ()):
+                enc = bytes.fromhex(hx)
+                ins = next(md.disasm(enc, 0))
+                ok, bm, im, dsp = classify(md, ins)
+                if ok and enc not in seen:
+                    seen[enc] = (_m, ins.op_str, bm, im, dsp)
+    return b, soi, read_va, list(seen.items())
 
 
 def seeded_state(rng, i):
@@ -256,7 +337,22 @@ def seeded_state(rng, i):
             xmm.append((rng.choice(EDGE_VALUES), rng.choice(EDGE_VALUES)))
         else:
             xmm.append((rng.getrandbits(64), rng.getrandbits(64)))
-    return gpr, flags, xmm
+    # The upper halves of the ymm registers need their own values, not zeroes: a 256-bit instruction that reads
+    # the wrong half, or a VEX.128 one that fails to clear its destination, is only visible against a non-zero
+    # upper state.
+    ymm_hi = []
+    for k in range(16):
+        if rng.random() < 0.3:
+            ymm_hi.append((rng.choice(EDGE_VALUES), rng.choice(EDGE_VALUES)))
+        else:
+            ymm_hi.append((rng.getrandbits(64), rng.getrandbits(64)))
+    # x87: st(0) = x, st(1) = y, the rest empty. The native half can load values with FLD but cannot load the status
+    # word, so the seed is the state two pushes produce: TOP = 6, no condition codes and no exception flags. That is
+    # also why the stack is left partly empty - a full stack would make the FLD case overflow instead of loading.
+    pair = X87_PAIRS[i % len(X87_PAIRS)] if i < 2 * len(EDGE_VALUES) else rng.choice(X87_PAIRS)
+    st = [struct.unpack('<Q', struct.pack('<d', v))[0] for v in pair] + [0] * 6
+    fpu_sw = 6 << 11
+    return gpr, flags, xmm, ymm_hi, st, fpu_sw, 0x027F
 
 
 def build_harness(outdir, cases, lifter):
@@ -309,7 +405,7 @@ def build_harness(outdir, cases, lifter):
     src.append('typedef struct { const char *mn; const char *ops;')
     src.append('                 const unsigned char *code; int len;')
     src.append('                 void (*fn)(CPU *); int approx; unsigned undef;')
-    src.append('                 unsigned basem, idxm; int dadj; } CASE;')
+    src.append('                 unsigned basem, idxm; int dadj; int x87; unsigned swmask; } CASE;')
     src.append('')
     for idx, name, enc, mn, ops, bm, im, dsp in table:
         src.append('static const unsigned char b_%05d[] = {%s};'
@@ -318,11 +414,22 @@ def build_harness(outdir, cases, lifter):
     src.append('static const CASE cases[] = {')
     for idx, name, enc, mn, ops, bm, im, dsp in table:
         esc = ops.replace('\\', '\\\\').replace('"', '\\"')
-        src.append('  { "%s", "%s", b_%05d, %d, %s, %d, 0x%Xu, 0x%Xu, 0x%Xu, %d },'
+        is_x87 = 1 if mn in X87_SYNTH else 0
+        if mn in ('fprem', 'fprem1'):
+            swmask = 0x7F00        # C0 C1 C2 TOP C3, the bits FPREM defines
+        elif mn in ('fnclex', 'fclex'):
+            swmask = 0x80FF        # the exception bits and B, the bits FNCLEX clears
+        elif mn == 'fnstsw':
+            swmask = 0             # AX is compared as a GPR and carries the whole word
+        elif is_x87:
+            swmask = 0x3800        # TOP only: C0-C3 are undefined for most x87 forms
+        else:
+            swmask = 0
+        src.append('  { "%s", "%s", b_%05d, %d, %s, %d, 0x%Xu, 0x%Xu, 0x%Xu, %d, %d, 0x%Xu },'
                    % (mn, esc, idx, len(enc), name,
                       1 if mn in APPROX_MNEMONICS else 0,
                       undefined_flags(mn, ops), bm, im,
-                      (-dsp) & 15))
+                      (-dsp) & 15, is_x87, swmask))
     src.append('};')
     src.append('static const int ncases = %d;' % len(table))
     src.append('')
@@ -495,7 +602,19 @@ int main(int argc, char **argv) {
             CPU c;
             memset(&c, 0, sizeof(c));
             for (int k = 0; k < 16; k++) *cpu_gpr(&c, k) = in.gpr[k];
-            memcpy(c.xmm, in.xmm, sizeof(c.xmm));
+            memcpy(c.xmm, in.xmm, 16 * sizeof(XMM));
+            memcpy(c.ymm_hi, in.ymm_hi, 16 * sizeof(XMM));
+            c.fpu_sw = in.fpu_sw;
+            c.fpu_cw = in.fpu_cw;
+            memset(c.fpu_tag, 0, sizeof c.fpu_tag);
+            /* The native half loads st(1) then st(0) and nothing else, so only those two are valid. */
+            for (int k = 0; k < 2; k++) {
+                int p = fpu_phys(&c, k);
+                double dv;
+                memcpy(&dv, &in.st[k], 8);
+                c.st[p] = dv;
+                c.fpu_tag[p] = 1;
+            }
             unpack_to_cpu(&c, in.flags);
             /* The lifted side gets a handler too, and for a better reason than
              * the native one: if the LIFTED code faults where the hardware did
@@ -557,6 +676,38 @@ int main(int argc, char **argv) {
                            (unsigned long long)c.xmm[k].u64[0]);
                 bad = 1;
             }
+            for (int k = 0; k < 16; k++) {
+                if (memcmp(&c.ymm_hi[k], &dt_out.ymm_hi[k], 16) == 0) continue;
+                if (verbose || fail < 20)
+                    printf("  MISMATCH %s %s | ymm%d(hi): native %016llx%016llx"
+                           " lifted %016llx%016llx\n", tc->mn, tc->ops, k,
+                           (unsigned long long)dt_out.ymm_hi[k].u64[1],
+                           (unsigned long long)dt_out.ymm_hi[k].u64[0],
+                           (unsigned long long)c.ymm_hi[k].u64[1],
+                           (unsigned long long)c.ymm_hi[k].u64[0]);
+                bad = 1;
+            }
+            if (tc->x87) {
+                double ld0 = fpu_st(&c, 0), ld1 = fpu_st(&c, 1);
+                uint64_t n0, n1, l0, l1;
+                memcpy(&n0, &dt_out.st[0], 8); memcpy(&n1, &dt_out.st[1], 8);
+                memcpy(&l0, &ld0, 8);          memcpy(&l1, &ld1, 8);
+                if (n0 != l0 || n1 != l1) {
+                    if (verbose || fail < 20)
+                        printf("  MISMATCH %s %s | st0/st1: native %016llx %016llx"
+                               " lifted %016llx %016llx\n", tc->mn, tc->ops,
+                               (unsigned long long)n0, (unsigned long long)n1,
+                               (unsigned long long)l0, (unsigned long long)l1);
+                    bad = 1;
+                }
+                unsigned swd = (dt_out.fpu_sw ^ c.fpu_sw) & tc->swmask;
+                if (swd) {
+                    if (verbose || fail < 20)
+                        printf("  MISMATCH %s %s | fpu_sw: native %04x lifted %04x (diff %03x)\n",
+                               tc->mn, tc->ops, dt_out.fpu_sw, c.fpu_sw, swd);
+                    bad = 1;
+                }
+            }
             if (bad) { fail++; break; } else pass++;
         }
     }
@@ -571,18 +722,22 @@ def emit_seeds(outdir, nseeds, ntrials, rng):
     lines = ['/* generated by difftest64.py */',
              '#include "cpu64.h"',
              'typedef struct { uint64_t gpr[16]; uint64_t flags; uint64_t _pad;',
-             '                 XMM xmm[16]; } DTSTATE;',
+             '                 XMM xmm[16]; XMM ymm_hi[16];',
+             '                 uint64_t st[8]; uint16_t fpu_sw; uint16_t fpu_cw; uint32_t _pad2; } DTSTATE;',
              '#define NSEEDS %d' % nseeds,
              '#define NTRIALS %d' % ntrials,
              '__declspec(align(16)) const DTSTATE seeds[NSEEDS] = {']
     for i in range(nseeds):
-        gpr, flags, xmm = seeded_state(rng, i)
+        gpr, flags, xmm, ymm_hi, st, fpu_sw, fpu_cw = seeded_state(rng, i)
         g = ','.join('0x%XULL' % v for v in gpr)
         # XMM's first member is float[4], so the lanes are set through the u64
         # designator rather than positionally - a positional initialiser would
         # quietly reinterpret the seed as floats.
         x = ','.join('{.u64={0x%XULL,0x%XULL}}' % (lo, hi) for (lo, hi) in xmm)
-        lines.append('  { {%s}, 0x%XULL, 0, {%s} },' % (g, flags, x))
+        y = ','.join('{.u64={0x%XULL,0x%XULL}}' % (lo, hi) for (lo, hi) in ymm_hi)
+        s = ','.join('0x%XULL' % v for v in st)
+        lines.append('  { {%s}, 0x%XULL, 0, {%s}, {%s}, {%s}, 0x%X, 0x%X, 0 },'
+                     % (g, flags, x, y, s, fpu_sw, fpu_cw))
     lines.append('};')
     p = os.path.join(outdir, 'dtseeds.h')
     with open(p, 'w') as f:
@@ -590,15 +745,76 @@ def emit_seeds(outdir, nseeds, ntrials, rng):
     return p
 
 
+def run_fprem_loop_probe():
+    """Build and run the multi-pass FPREM probe (see fprem64_probe.c).
+
+    A one-instruction differential test cannot reach the partial-reduction path: the hardware may stop with C2 = 1
+    and a partial remainder, which is a legal result for that single step. The game loops until C2 clears, so the
+    probe compares what the loop lands on, for both fprem and fprem1, over the huge exponent gaps a random double
+    pair almost always has.
+    """
+    import shutil
+    outdir = os.path.join(tempfile.gettempdir(), 'fprem64_probe')
+    os.makedirs(outdir, exist_ok=True)
+    shutil.copy(os.path.normpath(CPU64_H), outdir)
+    for name in ('fprem64_probe.c', 'fprem64_loop.asm'):
+        shutil.copy(os.path.join(HERE, name), outdir)
+
+    bat = os.path.join(outdir, 'build.bat')
+    with open(bat, 'w') as f:
+        f.write('@echo off\r\n')
+        f.write('call "%s" >nul 2>&1\r\n' % vcvars64())
+        f.write('cd /d "%s"\r\n' % outdir)
+        # Distinct basenames: cl compiles the .c to <name>.obj, so an asm object with the same name would be
+        # overwritten by the compile before the linker ever saw the loop routines.
+        f.write('ml64 /nologo /c fprem64_loop.asm >build.log 2>&1 || exit /b 1\r\n')
+        f.write('cl /nologo /std:c11 /Od /W3 fprem64_probe.c fprem64_loop.obj '
+                '/Fe:fprem64_probe.exe >>build.log 2>&1 || exit /b 1\r\n')
+    r = subprocess.run(['cmd', '/c', bat], capture_output=True, text=True)
+    if r.returncode != 0:
+        print('[!] build failed:')
+        log = os.path.join(outdir, 'build.log')
+        if os.path.exists(log):
+            print(open(log).read()[-4000:])
+        raise SystemExit(1)
+
+    r = subprocess.run([os.path.join(outdir, 'fprem64_probe.exe')], capture_output=True, text=True)
+    print(r.stdout[-8000:])
+    if r.stderr:
+        print(r.stderr[-2000:])
+    raise SystemExit(r.returncode)
+
+
 def main():
     argv = sys.argv[1:]
+    if '--fprem-loop' in argv:
+        run_fprem_loop_probe()
     count = 4000
     keep = False
     only_vex = '--vex' in argv
     argv = [a for a in argv if a != '--vex']
+    only = None
+    if '--only' in argv:
+        i = argv.index('--only')
+        only = frozenset(a for a in argv[i + 1].split(',') if a)
+        del argv[i:i + 2]
     if '--count' in argv:
         i = argv.index('--count')
         count = int(argv[i + 1])
+        del argv[i:i + 2]
+    nseeds, ntrials = 64, 8
+    if '--seeds' in argv:
+        i = argv.index('--seeds')
+        nseeds = int(argv[i + 1])
+        del argv[i:i + 2]
+    if '--trials' in argv:
+        i = argv.index('--trials')
+        ntrials = int(argv[i + 1])
+        del argv[i:i + 2]
+    clang = None
+    if '--clang' in argv:
+        i = argv.index('--clang')
+        clang = argv[i + 1]
         del argv[i:i + 2]
     if '--keep' in argv:
         keep = True
@@ -611,7 +827,7 @@ def main():
     rng = random.Random(1234567)      # fixed seed: a flaky corpus is not a test
 
     print('[*] sampling instruction encodings from %s' % os.path.basename(pe))
-    base, soi, read_va, cases = collect_corpus(pe, funcs, count, only_vex=only_vex)
+    base, soi, read_va, cases = collect_corpus(pe, funcs, count, only_vex=only_vex, only=only)
     print('[*] %d distinct encodings' % len(cases))
 
     lifter = Lifter(image_size=soi, read_va=None, image_base=base)
@@ -623,7 +839,7 @@ def main():
     shutil.copy(os.path.normpath(CPU64_H), outdir)
     shutil.copy(os.path.join(HERE, 'difftest64.asm'), outdir)
 
-    emit_seeds(outdir, 64, 8, rng)
+    emit_seeds(outdir, nseeds, ntrials, rng)
     path, ntab, skipped = build_harness(outdir, cases, lifter)
     print('[*] harness: %d testable cases, %d skipped' % (ntab, len(skipped)))
 
@@ -639,12 +855,13 @@ def main():
     bat = os.path.join(outdir, 'build.bat')
     with open(bat, 'w') as f:
         f.write('@echo off\r\n')
-        f.write('call "C:\\Program Files\\Microsoft Visual Studio\\2022\\Community'
-                '\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul 2>&1\r\n')
+        f.write('call "%s" >nul 2>&1\r\n' % vcvars64())
         f.write('cd /d "%s"\r\n' % outdir)
         f.write('ml64 /nologo /c difftest64.asm >build.log 2>&1 || exit /b 1\r\n')
-        f.write('cl /nologo /std:c11 /Od /W3 dtmain.c difftest64.obj /Fe:difftest64.exe '
-                '>>build.log 2>&1 || exit /b 1\r\n')
+        cc = '"%s" --driver-mode=cl -fuse-ld=link' % clang if clang else 'cl'   # MSVC's linker, from vcvars64
+        f.write('%s /nologo /std:c11 /Od /W3 dtmain.c difftest64.obj /Fe:difftest64.exe '
+                '>>build.log 2>&1 || exit /b 1\r\n' % cc)
+    print('[*] compiler: %s' % (clang or 'cl'))
     r = subprocess.run(['cmd', '/c', bat], capture_output=True, text=True)
     log = os.path.join(outdir, 'build.log')
     if r.returncode != 0:

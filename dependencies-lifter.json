@@ -12,6 +12,10 @@
         "sha256": "a03f354a044f9acea7de6044746edb9f4d2c811c185adcc74f985348a36268c9"
       },
       {
+        "path": "reference/pcrecomp/runtime/recomp64_cpu/cpu64.h",
+        "sha256": "bb39955bdfea3275bd254f7f9c78da3579e8525c768dabce4e1b80a7ed7ee41c"
+      },
+      {
         "path": "reference/pcrecomp/tools/__init__.py",
         "sha256": "d6f85ef10e172987ce5c15d9d0a869d82a76e7c2f62fc4deb412636773aa1b71"
       },
@@ -220,6 +224,10 @@
         "sha256": "337ad11b542b987763028f9b06a2b71500a7620dd7e75076c4ce27d5abf9f1bb"
       },
       {
+        "path": "reference/pcrecomp/tools/ida/README.md",
+        "sha256": "c63a64dd6a1bfbc0a6c1e3d1a5eaa24d5e0621290d200bb11057eb4e48526baf"
+      },
+      {
         "path": "reference/pcrecomp/tools/ida/ida_export.py",
         "sha256": "0d6e1ae02f1b0dee44ef20f529c98b26b83a114c3dc9e25cb075e63a36353079"
       },
@@ -234,10 +242,6 @@
       {
         "path": "reference/pcrecomp/tools/ida/ida_xrefs.py",
         "sha256": "24adcaaf6a63322fc3201ff472b31501633ce1bbc33538a1554739c6fc568205"
-      },
-      {
-        "path": "reference/pcrecomp/tools/ida/README.md",
-        "sha256": "c63a64dd6a1bfbc0a6c1e3d1a5eaa24d5e0621290d200bb11057eb4e48526baf"
       },
       {
         "path": "reference/pcrecomp/tools/le/le_parse.py",
@@ -261,11 +265,11 @@
       },
       {
         "path": "reference/pcrecomp/tools/lift/difftest64.asm",
-        "sha256": "90d8dcc1a5674414801ad7059b0ce97f72840f2e3d8597bac52a18d69fb95a20"
+        "sha256": "e4a420b04822d1819dc29cae3e3acc4cce494c60abb5847e0a82bd9989c03c59"
       },
       {
         "path": "reference/pcrecomp/tools/lift/difftest64.py",
-        "sha256": "fd702dfd09bcac5d343abbd383b7503a10e897a1a6dd219172c374205bc65947"
+        "sha256": "3f6f8d539fa566784dd59bd813cd601b15af4c2a6e3d04787555100007c1cc4c"
       },
       {
         "path": "reference/pcrecomp/tools/lift/eh32.py",
@@ -277,7 +281,7 @@
       },
       {
         "path": "reference/pcrecomp/tools/lift/generate64.py",
-        "sha256": "bf00af55f4b6a12760aacfa89252096e6e9e2cd48a0f0de062d1ba5f9da215ef"
+        "sha256": "e8f322499363b65c4603918493e27836817de5c8246ac56e18fe23a9d5c777ee"
       },
       {
         "path": "reference/pcrecomp/tools/lift/lift16.py",
@@ -301,7 +305,7 @@
       },
       {
         "path": "reference/pcrecomp/tools/lift/lift64_cpu.py",
-        "sha256": "e8310bf1fdc3dcd64ea9416d7028eabaeb44ae3329bd94d7d9c81424d1249cc5"
+        "sha256": "f3833915e82251ee3ce95d1812897fa66d8b9e36bd4f632491eb4b14ebfff827"
       },
       {
         "path": "reference/pcrecomp/tools/lift/name_lift.py",
@@ -364,6 +368,10 @@
         "sha256": "c0dcad43af9e546baa1d011ef762441efa0cf510f3d965c20c4d5fcb84ba0eb8"
       },
       {
+        "path": "reference/pcrecomp/tools/macho/README.md",
+        "sha256": "9ee47d2a7786bd20018be73ff9ce2e99b992a3f24cd1aca6e71c065a242ab202"
+      },
+      {
         "path": "reference/pcrecomp/tools/macho/__init__.py",
         "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
       },
@@ -372,16 +380,16 @@
         "sha256": "792e33d3562af27f37c4b16a785670a6023b7847fd1482a9b168601c098912a3"
       },
       {
-        "path": "reference/pcrecomp/tools/macho/README.md",
-        "sha256": "9ee47d2a7786bd20018be73ff9ce2e99b992a3f24cd1aca6e71c065a242ab202"
-      },
-      {
         "path": "reference/pcrecomp/tools/macho/survey.py",
         "sha256": "1dac02338fa6adb68414eb8d64205b47668664420795f76982af0589af701093"
       },
       {
         "path": "reference/pcrecomp/tools/macho/ufs.py",
         "sha256": "285d0bc84b4f5a4ddee6ee98dd2f50bc0a638d0be0e6a7d87cb2dc7c5498a09e"
+      },
+      {
+        "path": "reference/pcrecomp/tools/ne/README.md",
+        "sha256": "4a3e34992e762c8a28a5b5d5c5e00c454b0ca6a652de51c58d97b8b3d0ed5377"
       },
       {
         "path": "reference/pcrecomp/tools/ne/__init__.py",
@@ -418,10 +426,6 @@
       {
         "path": "reference/pcrecomp/tools/ne/ne_xref.py",
         "sha256": "aa1e0b2e41c36dfd476623997443d29dea6ad00c289af77a5612ca286828128e"
-      },
-      {
-        "path": "reference/pcrecomp/tools/ne/README.md",
-        "sha256": "4a3e34992e762c8a28a5b5d5c5e00c454b0ca6a652de51c58d97b8b3d0ed5377"
       },
       {
         "path": "reference/pcrecomp/tools/ne/win16.py",
@@ -475,7 +479,7 @@
     "fork": {
       "url": "https://github.com/Plastiquewind/pcrecomp.git",
       "branch": "android-port-fixes",
-      "note": "The vendored files are upstream 904ac31 plus that branch's one commit (lift32.py, lift32_sse.py, eh32.py); eh32.py is kept here with CRLF line endings, as pinned."
+      "note": "The vendored files are upstream 904ac31 plus that branch's commits: lift32.py, lift32_sse.py and eh32.py from the first; lift64_cpu.py, generate64.py, difftest64.py, difftest64.asm and runtime/recomp64_cpu/cpu64.h from the two after it (the x86-64 lifter as the ports use it, then packed SSE as whole-register operations). The branch stores those with LF line endings; the copies here keep CRLF, as pinned."
     }
   },
   "checked_lifter": {
