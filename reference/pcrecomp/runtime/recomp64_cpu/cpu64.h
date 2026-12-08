@@ -76,6 +76,28 @@ extern RECOMP_TLS uint8_t *recomp_gs_base;
 void dispatch(CPU *c, uint64_t target);
 /* The same, for an indirect jump (no return address was pushed). */
 void dispatch_jmp(CPU *c, uint64_t target);
+
+/* Call-site caches for indirect calls (opt-in: -DRECOMP64_SITE_CACHE on the lifted sources, GCC/Clang only).
+ * Each dispatch(c, t) in lifted code gets its own static word, a pointer to an immutable {va, fn} pair the host
+ * resolved for that site last time: the host's dispatch table entry of a lifted body, or an entry the host made once
+ * for an import that forwards to a lifted export. A hit is one load and one compare, then a direct call of the body;
+ * a miss (or a target the host does not cache: shims, sentinels) goes to recomp64_dispatch_miss, which runs the
+ * target as dispatch() would and may fill the word. One pointer is stored and loaded as a whole and what it points to
+ * never changes, so threads racing on a site only ever see a complete pair. The host's own sources leave the define
+ * out and call the dispatch() function itself. */
+typedef struct recomp64_site { uint64_t va; void (*fn)(CPU *c); } recomp64_site_t;
+void recomp64_dispatch_miss(CPU *c, uint64_t target, const recomp64_site_t **site);
+#if defined(RECOMP64_SITE_CACHE) && (defined(__GNUC__) || defined(__clang__))
+static inline void recomp64_dispatch_site(CPU *c, uint64_t target, const recomp64_site_t **site)
+{
+    const recomp64_site_t *e = __atomic_load_n(site, __ATOMIC_RELAXED);
+    if (__builtin_expect(e != NULL && e->va == target, 1)) { e->fn(c); return; }
+    recomp64_dispatch_miss(c, target, site);
+}
+#define RECOMP64_SITE_ ({ static const recomp64_site_t *recomp64_site_word_; &recomp64_site_word_; })
+#define dispatch(c, target) recomp64_dispatch_site((c), (target), RECOMP64_SITE_)
+#define dispatch_jmp(c, target) recomp64_dispatch_site((c), (target), RECOMP64_SITE_)
+#endif
 /* An instruction the lifter could not translate. Never returns. */
 void recomp_todo(uint64_t address, const char *what);
 #define RECOMP_TODO(address, what) recomp_todo((address), (what))
