@@ -41,6 +41,7 @@ Usage:
 
 funcs.txt lines: "0xADDR  size  name" (an IDA/Ghidra export).
 """
+import os
 import sys
 import re
 from types import SimpleNamespace
@@ -336,11 +337,143 @@ def strip_bnd(insns):
     return [_NoBndInsn(i) if i.mnemonic.startswith('bnd ') else i for i in insns]
 
 
+# ---- dead-flag elimination ---------------------------------------------------
+#
+# Lifted code keeps the status flags in the CPU struct, and nearly every ALU instruction writes all six, but few are
+# ever read: `sub` / `cmp` / `add` are followed by a branch on one flag, or by another instruction that writes them
+# all again. The C compiler cannot drop those stores, because the struct outlives the body. So the lifter works out,
+# per instruction, which flags a later instruction can still read (a backward liveness pass over the body), and
+# emits the masked helper forms (flags_sub_m(c, live, ...) in cpu64.h), which store only those.
+#
+# Everything the pass cannot see is treated as reading all flags: a jump out of the body (a tail jump, or a
+# fall-through into the next extent, which may be the same function split in two), an indirect jump, a lift error.
+# Two things are assumed, as the x64 calling convention makes the status flags volatile across calls: a callee does
+# not read the flags its caller left (a `call` reads none), and a caller does not read the flags a callee leaves
+# (nothing is live after `ret`). Compiled code relies on neither. Lifter(dead_flags=False), the default, emits every
+# flag as before; generate64.py turns the pass on.
+FLAG_BITS = {'cf': 0x001, 'pf': 0x004, 'af': 0x010, 'zf': 0x040, 'sf': 0x080, 'of': 0x800}
+ALL_FLAGS = 0x8D5
+_FLAG_FIELD = re.compile(r'\bc->(cf|pf|af|zf|sf|of)\b')
+_MASKABLE = re.compile(r'\bflags_(add|adc|sub|sbb|logicz|incs|decs)\(c, ')
+_CALLED = re.compile(r'\b([A-Za-z_]\w*)\s*\(')
+_LOCAL_GOTO = re.compile(r'\bgoto L_([0-9A-F]{12});')
+# Instructions that write these flags whatever their operands, through one of the masked helpers.
+_FLAG_DEFS = dict.fromkeys(('add', 'sub', 'cmp', 'and', 'or', 'xor', 'test', 'neg', 'adc', 'sbb'), ALL_FLAGS)
+_FLAG_DEFS.update(dict.fromkeys(('inc', 'dec'), ALL_FLAGS & ~FLAG_BITS['cf']))
+_ENDS_BLOCK = ('jmp', 'ret', 'retn', 'retf', 'iret', 'iretd', 'iretq', 'hlt')
+
+
+def cpu64_flag_readers(path=None):
+    """{helper or macro name in cpu64.h: the status flags it may read}, transitively through the helpers it calls.
+    A flag the body only assigns is not a read; anything else that names one is (conservatively: `c->of = ... ^
+    c->cf` reads cf)."""
+    path = path or os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'runtime', 'recomp64_cpu',
+                                'cpu64.h')
+    with open(path) as f:
+        text = f.read()
+    bodies = {}
+    for m in re.finditer(r'^static inline [^\n;{]*?\b(\w+)\s*\([^)]*\)\s*\{', text, re.M):
+        depth, i = 1, m.end()
+        while depth and i < len(text):
+            depth += {'{': 1, '}': -1}.get(text[i], 0)
+            i += 1
+        bodies[m.group(1)] = text[m.end():i]
+    for m in re.finditer(r'^#define (\w+)\(.*(?:\\\n.*)*', text, re.M):
+        bodies.setdefault(m.group(1), m.group(0))
+    reads = {}
+    for name, body in bodies.items():
+        r = 0
+        for f in _FLAG_FIELD.finditer(body):
+            rest = body[f.end():f.end() + 4].lstrip()
+            if not (rest.startswith('=') and not rest.startswith('==')):
+                r |= FLAG_BITS[f.group(1)]
+        reads[name] = r
+    changed = True
+    while changed:
+        changed = False
+        for name, body in bodies.items():
+            r = reads[name]
+            for callee in _CALLED.findall(body):
+                if callee != name and callee in reads:
+                    r |= reads[callee]
+            if r != reads[name]:
+                reads[name], changed = r, True
+    return reads
+
+
+_FLAG_READERS = None
+
+
+def flag_liveness(insns, texts):
+    """Per instruction, the flags its helpers must store: those a later instruction may read before they are written
+    again, and those it reads itself. texts[k] is the C the lifter emitted for insns[k]."""
+    global _FLAG_READERS
+    if _FLAG_READERS is None:
+        _FLAG_READERS = cpu64_flag_readers()
+    n = len(insns)
+    index = {ins.address: k for k, ins in enumerate(insns)}
+    use, own, kill, succ, fixed = [0] * n, [0] * n, [0] * n, [], [0] * n
+    for k, ins in enumerate(insns):
+        t = texts[k]
+        parts = ins.mnemonic.split()
+        base = parts[-1]
+        # Flags the instruction's own C names. A helper reads its inputs before it stores, so the flags only a
+        # helper reads (adc's CF) are live before the instruction but need not be stored by it.
+        for f in _FLAG_FIELD.finditer(t):
+            own[k] |= FLAG_BITS[f.group(1)]
+        u = own[k]
+        for callee in _CALLED.findall(t):
+            u |= _FLAG_READERS.get(callee, 0)
+        use[k] = u
+        if len(_MASKABLE.findall(t)) > 1:
+            own[k] |= u          # one helper may read what another one of the same instruction stores
+        if base in _FLAG_DEFS and (len(parts) == 1 or parts[:-1] == ['lock']) and _MASKABLE.search(t):
+            kill[k] = _FLAG_DEFS[base]
+        s = []
+        if 'goto _ljump' in t or 'RECOMP_TODO' in t:
+            fixed[k] = ALL_FLAGS
+        for g in _LOCAL_GOTO.findall(t):
+            a = int(g, 16)
+            if a in index:
+                s.append(index[a])
+            else:
+                fixed[k] = ALL_FLAGS
+        if 'return;' in t and base not in ('ret', 'retn'):
+            fixed[k] = ALL_FLAGS
+        if base not in _ENDS_BLOCK:
+            if k + 1 < n:
+                s.append(k + 1)
+            else:
+                fixed[k] = ALL_FLAGS
+        succ.append(s)
+    live_out = list(fixed)
+    live_in = [use[k] | (live_out[k] & ~kill[k]) for k in range(n)]
+    changed = True
+    while changed:
+        changed = False
+        for k in range(n - 1, -1, -1):
+            o = fixed[k]
+            for j in succ[k]:
+                o |= live_in[j]
+            if o != live_out[k]:
+                live_out[k] = o
+                live_in[k] = use[k] | (o & ~kill[k])
+                changed = True
+    return [live_out[k] | own[k] for k in range(n)]
+
+
+def mask_flags(lines, live):
+    """An instruction's flag helpers in their masked form, storing only the flags in `live`."""
+    sub = r'flags_\1_m(c, 0x%Xu, ' % live
+    return [_MASKABLE.sub(sub, ln) for ln in lines]
+
+
 class Lifter:
-    def __init__(self, image_size, read_va=None, image_base=None):
+    def __init__(self, image_size, read_va=None, image_base=None, dead_flags=False):
         self.image_lo = IMAGE_BASE if image_base is None else image_base
         self.image_hi = self.image_lo + image_size
         self.read_va = read_va            # (va, n) -> bytes
+        self.dead_flags = dead_flags      # masked flag helpers (flag_liveness)
         self.func_start = 0
         self.func_end = 0
         self.jumptables = {}
@@ -2016,7 +2149,23 @@ class Lifter:
             out.append('    uint64_t _ind = 0;')
         if has_eh:
             out.append('    ES3_EH_ENTER(0x%Xull);' % start)
+        # Per instruction, not per function. A single operand the lifter
+        # cannot express - a segment-register move, capstone's `riz`
+        # pseudo-index, a 1-byte gs: access - is data that the extent
+        # walked into, and there is a lot of it: constant pools and jump
+        # tables sit inside functions. Letting that raise loses the whole
+        # body, including the several-thousand-byte real function wrapped
+        # around it. A TODO costs one instruction and keeps the rest.
+        translated = []
         for ins in insns:
+            try:
+                translated.append(self.translate(ins, labels))
+            except Exception as e:
+                translated.append([_todo(ins.address, '%s %s [%s]'
+                                         % (ins.mnemonic, ins.op_str, type(e).__name__))])
+        live = (flag_liveness(insns, ['\n'.join(t) for t in translated])
+                if self.dead_flags and not has_eh else None)
+        for k, ins in enumerate(insns):
             if ins.address in labels:
                 out.append('L_%012X:' % ins.address)
                 # The guest PC, maintained at basic-block granularity.
@@ -2030,18 +2179,9 @@ class Lifter:
                 # would be exact and cost far more; per block is free next to
                 # the dispatch it already went through.
                 out.append('    c->rip = 0x%Xull;' % ins.address)
-            # Per instruction, not per function. A single operand the lifter
-            # cannot express - a segment-register move, capstone's `riz`
-            # pseudo-index, a 1-byte gs: access - is data that the extent
-            # walked into, and there is a lot of it: constant pools and jump
-            # tables sit inside functions. Letting that raise loses the whole
-            # body, including the several-thousand-byte real function wrapped
-            # around it. A TODO costs one instruction and keeps the rest.
-            try:
-                lines = self.translate(ins, labels)
-            except Exception as e:
-                lines = [_todo(ins.address, '%s %s [%s]'
-                               % (ins.mnemonic, ins.op_str, type(e).__name__))]
+            lines = translated[k]
+            if live is not None:
+                lines = mask_flags(lines, live[k])
             for line in lines:
                 out.append('    %-60s /* %012X: %s %s */'
                            % (line, ins.address, ins.mnemonic, ins.op_str))

@@ -34,10 +34,12 @@ Two things it does NOT do, both deliberate:
 This file also closes the catalog; see the note in main().
 
 Usage:
-  py -3.11 generate64.py <game.exe> <funcs.txt> <outdir> [--split N] [--hle-base ADDR]
+  py -3.11 generate64.py <game.exe> <funcs.txt> <outdir> [--split N] [--hle-base ADDR] [--all-flags]
 
 --hle-base: where this image's import sentinels start (default 0xE5E30000). Every image loaded into one process
 needs its own range, so the dispatcher can tell whose import a sentinel is.
+--all-flags: store every status flag an instruction writes, instead of only those a later instruction can read
+(dead-flag elimination in lift64_cpu.py; it assumes the x64 convention that flags are not passed across calls).
 """
 
 import bisect
@@ -324,6 +326,9 @@ def main():
     direct_calls = '--dispatch-calls' not in argv
     if not direct_calls:
         argv.remove('--dispatch-calls')
+    dead_flags = '--all-flags' not in argv
+    if not dead_flags:
+        argv.remove('--all-flags')
     if '--hle-base' in argv:
         global HLE_BASE
         i = argv.index('--hle-base')
@@ -338,7 +343,7 @@ def main():
     data, base, soi, entry, secs, imp_rva, reloc_rva, reloc_sz = read_pe(exe_path)
     lift64_cpu.IMAGE_BASE = base
     read_va = make_reader(data, base, secs)
-    lf = Lifter(image_size=soi, read_va=read_va, image_base=base)
+    lf = Lifter(image_size=soi, read_va=read_va, image_base=base, dead_flags=dead_flags)
 
     bounds = load_bounds(funcs_path)
     iat = parse_imports(data, base, secs, imp_rva)

@@ -380,84 +380,109 @@ static inline void eflags_unpack(CPU *c, uint64_t v)
 static inline uint64_t size_mask(int sz) { return sz == 8 ? ~(uint64_t)0 : (((uint64_t)1 << (8 * sz)) - 1); }
 static inline uint64_t sign_bit(int sz) { return (uint64_t)1 << (8 * sz - 1); }
 
-static inline void flags_szp(CPU *c, uint64_t r, int sz)
+/* Masked forms. The lifter knows, per instruction, which of the status flags a later instruction can read before
+ * they are written again (lift64_cpu.py, dead-flag elimination); it passes them as `live`, a constant with the EFLAGS
+ * bits below, and the helper stores only those. The result is the same for any mask. The unmasked names store all
+ * six, for code that does not know. */
+#define RF_CF 0x001u
+#define RF_PF 0x004u
+#define RF_AF 0x010u
+#define RF_ZF 0x040u
+#define RF_SF 0x080u
+#define RF_OF 0x800u
+#define RF_ALL (RF_CF | RF_PF | RF_AF | RF_ZF | RF_SF | RF_OF)
+
+static inline void flags_szp_m(CPU *c, unsigned live, uint64_t r, int sz)
 {
-    uint8_t low = (uint8_t)r, p = 1;
-    for (int i = 0; i < 8; i++) p ^= (low >> i) & 1;
-    c->pf = p;
-    c->zf = r == 0;
-    c->sf = (r & sign_bit(sz)) != 0;
+    if (live & RF_PF) {
+        uint8_t low = (uint8_t)r, p = 1;
+        for (int i = 0; i < 8; i++) p ^= (low >> i) & 1;
+        c->pf = p;
+    }
+    if (live & RF_ZF) c->zf = r == 0;
+    if (live & RF_SF) c->sf = (r & sign_bit(sz)) != 0;
 }
 
-static inline uint64_t flags_add(CPU *c, uint64_t a, uint64_t b, int sz)
+static inline uint64_t flags_add_m(CPU *c, unsigned live, uint64_t a, uint64_t b, int sz)
 {
     uint64_t m = size_mask(sz), x = a & m, y = b & m, r = (x + y) & m;
-    c->cf = r < x;
-    c->of = ((x ^ r) & (y ^ r) & sign_bit(sz)) != 0;
-    c->af = ((x ^ y ^ r) >> 4) & 1;
-    flags_szp(c, r, sz);
+    if (live & RF_CF) c->cf = r < x;
+    if (live & RF_OF) c->of = ((x ^ r) & (y ^ r) & sign_bit(sz)) != 0;
+    if (live & RF_AF) c->af = ((x ^ y ^ r) >> 4) & 1;
+    flags_szp_m(c, live, r, sz);
     return r;
 }
 
-static inline uint64_t flags_adc(CPU *c, uint64_t a, uint64_t b, int sz)
+static inline uint64_t flags_adc_m(CPU *c, unsigned live, uint64_t a, uint64_t b, int sz)
 {
     uint64_t m = size_mask(sz), x = a & m, y = b & m, ci = c->cf ? 1 : 0;
     uint64_t r = (x + y + ci) & m;
-    c->cf = ci ? (r <= x) : (r < x);
-    c->of = ((x ^ r) & (y ^ r) & sign_bit(sz)) != 0;
-    c->af = ((x ^ y ^ r) >> 4) & 1;
-    flags_szp(c, r, sz);
+    if (live & RF_CF) c->cf = ci ? (r <= x) : (r < x);
+    if (live & RF_OF) c->of = ((x ^ r) & (y ^ r) & sign_bit(sz)) != 0;
+    if (live & RF_AF) c->af = ((x ^ y ^ r) >> 4) & 1;
+    flags_szp_m(c, live, r, sz);
     return r;
 }
 
-static inline uint64_t flags_sub(CPU *c, uint64_t a, uint64_t b, int sz)
+static inline uint64_t flags_sub_m(CPU *c, unsigned live, uint64_t a, uint64_t b, int sz)
 {
     uint64_t m = size_mask(sz), x = a & m, y = b & m, r = (x - y) & m;
-    c->cf = x < y;
-    c->of = ((x ^ y) & (x ^ r) & sign_bit(sz)) != 0;
-    c->af = ((x ^ y ^ r) >> 4) & 1;
-    flags_szp(c, r, sz);
+    if (live & RF_CF) c->cf = x < y;
+    if (live & RF_OF) c->of = ((x ^ y) & (x ^ r) & sign_bit(sz)) != 0;
+    if (live & RF_AF) c->af = ((x ^ y ^ r) >> 4) & 1;
+    flags_szp_m(c, live, r, sz);
     return r;
 }
 
-static inline uint64_t flags_sbb(CPU *c, uint64_t a, uint64_t b, int sz)
+static inline uint64_t flags_sbb_m(CPU *c, unsigned live, uint64_t a, uint64_t b, int sz)
 {
     uint64_t m = size_mask(sz), x = a & m, y = b & m, bi = c->cf ? 1 : 0;
     uint64_t r = (x - y - bi) & m;
-    c->cf = bi ? (x <= y) : (x < y);
-    c->of = ((x ^ y) & (x ^ r) & sign_bit(sz)) != 0;
-    c->af = ((x ^ y ^ r) >> 4) & 1;
-    flags_szp(c, r, sz);
+    if (live & RF_CF) c->cf = bi ? (x <= y) : (x < y);
+    if (live & RF_OF) c->of = ((x ^ y) & (x ^ r) & sign_bit(sz)) != 0;
+    if (live & RF_AF) c->af = ((x ^ y ^ r) >> 4) & 1;
+    flags_szp_m(c, live, r, sz);
     return r;
 }
 
 /* AND, OR, XOR, TEST: CF and OF clear, AF undefined (cleared here). */
-static inline uint64_t flags_logicz(CPU *c, uint64_t v, int sz)
+static inline uint64_t flags_logicz_m(CPU *c, unsigned live, uint64_t v, int sz)
 {
     uint64_t r = v & size_mask(sz);
-    c->cf = 0; c->of = 0; c->af = 0;
-    flags_szp(c, r, sz);
+    if (live & RF_CF) c->cf = 0;
+    if (live & RF_OF) c->of = 0;
+    if (live & RF_AF) c->af = 0;
+    flags_szp_m(c, live, r, sz);
     return r;
 }
 
 /* INC and DEC leave CF alone. */
-static inline uint64_t flags_incs(CPU *c, uint64_t x, int sz)
+static inline uint64_t flags_incs_m(CPU *c, unsigned live, uint64_t x, int sz)
 {
     uint64_t m = size_mask(sz), v = x & m, r = (v + 1) & m;
-    c->of = v == (sign_bit(sz) - 1);
-    c->af = ((v ^ 1 ^ r) >> 4) & 1;
-    flags_szp(c, r, sz);
+    if (live & RF_OF) c->of = v == (sign_bit(sz) - 1);
+    if (live & RF_AF) c->af = ((v ^ 1 ^ r) >> 4) & 1;
+    flags_szp_m(c, live, r, sz);
     return r;
 }
 
-static inline uint64_t flags_decs(CPU *c, uint64_t x, int sz)
+static inline uint64_t flags_decs_m(CPU *c, unsigned live, uint64_t x, int sz)
 {
     uint64_t m = size_mask(sz), v = x & m, r = (v - 1) & m;
-    c->of = v == sign_bit(sz);
-    c->af = ((v ^ 1 ^ r) >> 4) & 1;
-    flags_szp(c, r, sz);
+    if (live & RF_OF) c->of = v == sign_bit(sz);
+    if (live & RF_AF) c->af = ((v ^ 1 ^ r) >> 4) & 1;
+    flags_szp_m(c, live, r, sz);
     return r;
 }
+
+static inline void flags_szp(CPU *c, uint64_t r, int sz) { flags_szp_m(c, RF_ALL, r, sz); }
+static inline uint64_t flags_add(CPU *c, uint64_t a, uint64_t b, int sz) { return flags_add_m(c, RF_ALL, a, b, sz); }
+static inline uint64_t flags_adc(CPU *c, uint64_t a, uint64_t b, int sz) { return flags_adc_m(c, RF_ALL, a, b, sz); }
+static inline uint64_t flags_sub(CPU *c, uint64_t a, uint64_t b, int sz) { return flags_sub_m(c, RF_ALL, a, b, sz); }
+static inline uint64_t flags_sbb(CPU *c, uint64_t a, uint64_t b, int sz) { return flags_sbb_m(c, RF_ALL, a, b, sz); }
+static inline uint64_t flags_logicz(CPU *c, uint64_t v, int sz) { return flags_logicz_m(c, RF_ALL, v, sz); }
+static inline uint64_t flags_incs(CPU *c, uint64_t x, int sz) { return flags_incs_m(c, RF_ALL, x, sz); }
+static inline uint64_t flags_decs(CPU *c, uint64_t x, int sz) { return flags_decs_m(c, RF_ALL, x, sz); }
 
 /* Shifts and rotates. The count is masked to 6 bits (5 below 64-bit); a zero count leaves the value and the flags. */
 static inline unsigned count_mask(uint64_t cnt, int sz) { return (unsigned)(cnt & (sz == 8 ? 63u : 31u)); }

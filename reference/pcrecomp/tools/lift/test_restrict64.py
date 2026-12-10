@@ -54,7 +54,7 @@ def loads(text):
     """Loads of c->rsp and of recomp_guest_base in the lifted body's IR."""
     body = text[text.index("@L_000140001000("):]
     body = body[:body.index("\n}\n")]
-    rsp = set(re.findall(r"(%\d+) = getelementptr inbounds (?:%struct\.CPU, ptr %0, i64 0, i32 4|i8, ptr %0, i64 32)\b",
+    rsp = set(re.findall(r"(%\d+) = getelementptr (?:inbounds )?(?:nuw )?(?:%struct\.CPU, ptr %0, i64 0, i32 4|i8, ptr %0, i64 32)\b",
                          body))
     n_rsp = sum(1 for m in re.finditer(r"= load i64, ptr (%\d+)", body) if m.group(1) in rsp)
     n_base = body.count("load ptr, ptr @recomp_guest_base")
