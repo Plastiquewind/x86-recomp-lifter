@@ -26,11 +26,15 @@ GPL-3.0-or-later for this repository's tools (`LICENSE`); the vendored pcrecomp 
 
 ## How a game uses it
 
-Add it as a git subtree at `ext/x86-recomp-lifter`:
+Add it as a git submodule at `ext/x86-recomp-lifter`:
 
 ```powershell
-git subtree add --prefix ext/x86-recomp-lifter https://github.com/Plastiquewind/x86-recomp-lifter.git main --squash
+git submodule add https://github.com/Plastiquewind/x86-recomp-lifter.git ext/x86-recomp-lifter
+git submodule update --remote ext/x86-recomp-lifter   # later: move the pin to the latest main, then commit it
 ```
+
+Fixes made from a game are committed inside `ext/x86-recomp-lifter` (switch it to `main` first; a submodule starts on a
+detached HEAD) and pushed here before the game commits the new pin.
 
 The game repository keeps its own driver (in the Arkham City port, `tools/lift_arkham.py` and `tools/make_catalogs.py`)
 with the module list, bases and image hashes in `config/modules.json`, and the function catalogs it makes from its

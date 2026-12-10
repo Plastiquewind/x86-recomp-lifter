@@ -37,10 +37,10 @@ meant to be neutral must give byte-identical output), then build and run it.
   examples and docs say "the game"; everything about a particular game lives in that game's repository. The only
   exceptions are the existing credits in `README.md` and `THIRD_PARTY_NOTICES.md`. Before committing, search the diff
   for the names of the games you know about.
-- **It lives inside game repositories.** Game repositories hold this one as a git subtree at `ext/x86-recomp-lifter`, and its
+- **It lives inside game repositories.** Game repositories hold this one as a git submodule at `ext/x86-recomp-lifter`, and its
   tools find the game repository two folders up or at `PORT_GAME_ROOT`. Test a change from a game repository that
-  holds it (the android-port-template, or a real port), and keep game-repository changes out of the same commit: a
-  commit here touches only `ext/x86-recomp-lifter/` so that `git subtree push` carries it cleanly.
+  holds it (the android-port-template, or a real port), and keep game-repository changes out of the same commit: commit
+  inside the submodule, then the game commits the new pin separately.
 - **Publishing is the maintainer's call.** Commit locally; pushing to the shared repository, tags and releases happen
   only on request.
 - Write documentation in plain English prose.
