@@ -2009,7 +2009,7 @@ class Lifter:
             labels = set(insn_addrs)
 
         fname = name or ('L_%012X' % start)
-        out = ['void %s(CPU *c)' % fname, '{']
+        out = ['void %s(CPU *RECOMP64_RESTRICT c)' % fname, '{']
         # The entry is a block leader too, and it is not always in `labels`.
         out.append('    c->rip = 0x%Xull;' % start)
         if has_indirect or has_eh:

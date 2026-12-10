@@ -13,7 +13,7 @@
       },
       {
         "path": "reference/pcrecomp/runtime/recomp64_cpu/cpu64.h",
-        "sha256": "8f3140518ccdb3b4354ce30c36cb4485676c34e6a86967b7729cd075375c56a2"
+        "sha256": "566224b52426bd5f114a1248a4ccc91641e924e549d08bce766c092571c25b10"
       },
       {
         "path": "reference/pcrecomp/tools/__init__.py",
@@ -276,12 +276,20 @@
         "sha256": "f8e74e66c101fc6b37fb2f94d0001b918066b024e8ff07bcb614d9293cdf71c6"
       },
       {
+        "path": "reference/pcrecomp/tools/lift/fprem64_loop.asm",
+        "sha256": "c6511f8e5293ae27e0056c87ea061d81280efeae88dda3f55d50ba9d21f4d3e8"
+      },
+      {
+        "path": "reference/pcrecomp/tools/lift/fprem64_probe.c",
+        "sha256": "1d1217d6c2c7d4924cdb44fbb14e7090c1f0e927f14e9dcd5aa77f17f3566b89"
+      },
+      {
         "path": "reference/pcrecomp/tools/lift/generate.py",
         "sha256": "b031040493937452db873e024e07b5ad342c5ece70938cf10c2d7a420525e4cb"
       },
       {
         "path": "reference/pcrecomp/tools/lift/generate64.py",
-        "sha256": "e8f322499363b65c4603918493e27836817de5c8246ac56e18fe23a9d5c777ee"
+        "sha256": "9c0adf5ceb99f958e9fc992880e4389b91ad76822dec3429314055ebb9d48a04"
       },
       {
         "path": "reference/pcrecomp/tools/lift/lift16.py",
@@ -305,7 +313,7 @@
       },
       {
         "path": "reference/pcrecomp/tools/lift/lift64_cpu.py",
-        "sha256": "f3833915e82251ee3ce95d1812897fa66d8b9e36bd4f632491eb4b14ebfff827"
+        "sha256": "dbe72272df5b21e22d4085192791a2dbcb79d93b30a6638cb84d9d6d74c5eaac"
       },
       {
         "path": "reference/pcrecomp/tools/lift/name_lift.py",
@@ -348,6 +356,10 @@
         "sha256": "d9500643ac7d19d4e0c2d5ee68bf44a4e0906f95ef2b29cd5764228935c1b42c"
       },
       {
+        "path": "reference/pcrecomp/tools/lift/test_lock64.py",
+        "sha256": "07996fcb1d3c4c6c1c0397e1490a883d1ca85d05afa0b0a7768e9b20d3d74c13"
+      },
+      {
         "path": "reference/pcrecomp/tools/lift/test_loopcc.py",
         "sha256": "29551bfe27876bcb42b370a928a0b4d8822521e663784f037ae87875094538da"
       },
@@ -358,6 +370,10 @@
       {
         "path": "reference/pcrecomp/tools/lift/test_repz_ret.py",
         "sha256": "e2410dd5f103b88b1941d27f38d7a18c22548ec07915407f33393802fb778cd2"
+      },
+      {
+        "path": "reference/pcrecomp/tools/lift/test_restrict64.py",
+        "sha256": "f5c3e0ab818034f501bdbca5e518b4b109270b5e62df7b7be169b58c8519d74a"
       },
       {
         "path": "reference/pcrecomp/tools/lift/test_sar_narrow.py",
@@ -479,7 +495,7 @@
     "fork": {
       "url": "https://github.com/Plastiquewind/pcrecomp.git",
       "branch": "android-port-fixes",
-      "note": "The vendored files are upstream 904ac31 plus that branch's commits: lift32.py, lift32_sse.py and eh32.py from the first; lift64_cpu.py, generate64.py, difftest64.py, difftest64.asm and runtime/recomp64_cpu/cpu64.h from the two after it (the x86-64 lifter as the ports use it, then packed SSE as whole-register operations). The branch stores those with LF line endings; the copies here keep CRLF, as pinned."
+      "note": "The vendored files are upstream 904ac31 plus that branch's commits: lift32.py, lift32_sse.py and eh32.py from the first; the x86-64 lifter (lift64_cpu.py, generate64.py, difftest64.py, difftest64.asm, test_lock64.py, test_restrict64.py, the fprem64 probe and runtime/recomp64_cpu/cpu64.h) from the commits after it, up to 9b4b470 (lifted bodies take a restrict CPU; opt-in const guest base). The branch stores those with LF line endings; lift64_cpu.py, generate64.py and cpu64.h keep CRLF here, as pinned."
     }
   },
   "checked_lifter": {

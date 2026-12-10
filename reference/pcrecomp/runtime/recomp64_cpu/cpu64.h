@@ -65,7 +65,24 @@ typedef struct CPU {
 } CPU;
 
 /* Set by the host: the host address of guest address 0, and the TEB of the running thread (gs:). */
+#ifdef RECOMP64_CONST_GUEST_BASE
+/* Opt-in for the lifted sources of a host that sets the base once, before any lifted code runs: declared const, the
+ * compiler loads it once per function instead of after every guest store. The host's own sources, which set it,
+ * leave the define out. */
+extern uint8_t *const recomp_guest_base;
+#else
 extern uint8_t *recomp_guest_base;
+#endif
+
+/* Lifted bodies take their CPU as `CPU *RECOMP64_RESTRICT c`: the CPU never lives in guest memory, so a guest store
+ * cannot change a register, and the compiler may keep c->rsp and the rest in host registers across guest stores
+ * instead of reloading them. Calls still see c, so a callee's changes are not lost. A host that puts the CPU inside
+ * guest memory defines RECOMP64_RESTRICT empty. With Clang, a large body uses c more often than LLVM's capture
+ * tracking looks by default (100 uses), and the qualifier is then ignored; build the lifted sources with
+ * -mllvm -capture-tracking-max-uses-to-explore=100000 to keep it. */
+#ifndef RECOMP64_RESTRICT
+#define RECOMP64_RESTRICT __restrict
+#endif
 /* A host with several guest threads builds with -DRECOMP_TLS=_Thread_local, so gs: is per thread. */
 #ifndef RECOMP_TLS
 #define RECOMP_TLS
