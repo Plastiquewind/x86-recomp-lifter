@@ -313,7 +313,11 @@
       },
       {
         "path": "reference/pcrecomp/tools/lift/lift64_cpu.py",
-        "sha256": "4adbe4812a9969be1003cbfc533020ea0927d897ff29bf9025b6eaae7c185d4d"
+        "sha256": "8825c02bbcea249131e992765b1d3ad9d073b4a876ddc64e23984159c0c2e4a5"
+      },
+      {
+        "path": "reference/pcrecomp/tools/lift/test_sqrtpd64.py",
+        "sha256": "3e8a8a68a649da662896ba03cfd54fe1d5b8d6c76931ca9df61cf509268c5d49"
       },
       {
         "path": "reference/pcrecomp/tools/lift/name_lift.py",
@@ -503,7 +507,7 @@
     "fork": {
       "url": "https://github.com/Plastiquewind/pcrecomp.git",
       "branch": "android-port-fixes",
-      "note": "The vendored files are upstream 904ac31 plus that branch's commits: lift32.py, lift32_sse.py and eh32.py from the first; the x86-64 lifter (lift64_cpu.py, generate64.py, difftest64.py, difftest64.asm, test_lock64.py, test_restrict64.py, test_dead_flags64.py, test_local_flags64.py, the fprem64 probe and runtime/recomp64_cpu/cpu64.h) from the commits after it, up to 8e264ac (flags in locals). The branch stores those with LF line endings; lift64_cpu.py, generate64.py and cpu64.h keep CRLF here, as pinned."
+      "note": "The vendored files are upstream 904ac31 plus that branch's commits: lift32.py, lift32_sse.py and eh32.py from the first; the x86-64 lifter (lift64_cpu.py, generate64.py, difftest64.py, difftest64.asm, test_lock64.py, test_restrict64.py, test_dead_flags64.py, test_local_flags64.py, the fprem64 probe and runtime/recomp64_cpu/cpu64.h) from the commits after it, up to 032108f (sqrtpd/sqrtps packed sqrt, plus the earlier flag changes up to 8e264ac). The branch stores those with LF line endings; lift64_cpu.py, generate64.py and cpu64.h keep CRLF here, as pinned."
     }
   },
   "checked_lifter": {

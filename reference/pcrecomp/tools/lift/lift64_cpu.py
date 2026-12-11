@@ -190,7 +190,7 @@ SSE64_EXTRA = (
     frozenset(PACKED_ARITH) | frozenset(PACKED_MINMAX)
     | frozenset({'shufps', 'shufpd', 'unpcklps', 'unpckhps',
                  'unpcklpd', 'unpckhpd', 'movhlps', 'movlhps',
-                 'movmskps', 'movmskpd', 'sqrtps', 'rcpps',
+                 'movmskps', 'movmskpd', 'sqrtps', 'sqrtpd', 'rcpps',
                  'rsqrtps', 'rsqrtss', 'rcpss', 'cvtdq2pd',
                  'movlps', 'movhps', 'movlpd', 'movhpd',
                  'cvtsi2ssl', 'cvtsi2sdl', 'cvtsi2ssq', 'cvtsi2sdq',
@@ -1105,10 +1105,15 @@ class Lifter:
             rd_ = self._sd if wide else self._ss
             return ['%s = %s(%s);' % (rd_(insn, d), 'sqrt' if wide else 'sqrtf',
                                       rd_(insn, s))]
-        if m == 'sqrtps':
+        if m in ('sqrtps', 'sqrtpd'):
+            wide = m == 'sqrtpd'
             n = self._xi(d)
-            body = ' '.join('c->xmm[%d].f32[%d] = sqrtf(_s.f32[%d]);' % (n, i, i)
-                            for i in range(4))
+            if wide:
+                body = ' '.join('c->xmm[%d].f64[%d] = sqrt(_s.f64[%d]);' % (n, i, i)
+                                for i in range(2))
+            else:
+                body = ' '.join('c->xmm[%d].f32[%d] = sqrtf(_s.f32[%d]);' % (n, i, i)
+                                for i in range(4))
             return ['{ XMM _s = %s; %s }' % (self._xm(insn, s), body)]
 
         if m in ('rsqrtss', 'rcpss'):
