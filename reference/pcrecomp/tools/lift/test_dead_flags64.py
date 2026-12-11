@@ -3,7 +3,8 @@
 lift_function(dead_flags=True) runs a backward liveness pass over the body and emits flags_<op>_m(c, live, ...), which
 cpu64.h defines to store only the EFLAGS bits in `live`. The first part checks the masks the pass picks for small
 bodies: a branch keeps what it reads, a jump out of the body or an indirect jump keeps everything, `call` reads
-nothing and nothing is live after `ret`. The second compiles the masked helpers with a host Clang (on PATH, or the
+nothing and nothing is live after `ret`. The second lifts small modules of several bodies and checks the masks
+module_flag_entries and remask_body narrow across jumps from one body to another. The third compiles the masked helpers with a host Clang (on PATH, or the
 CLANG environment variable) and checks, for every helper, width and mask, that the result is the unmasked one, the
 flags in the mask are the unmasked ones and the others are left untouched; it is skipped when no Clang is found.
 
@@ -20,7 +21,7 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-from lift64_cpu import ALL_FLAGS, FLAG_BITS, Lifter, cpu64_flag_readers
+from lift64_cpu import ALL_FLAGS, FLAG_BITS, Lifter, cpu64_flag_readers, module_flag_entries, remask_body
 
 RUNTIME = os.path.normpath(os.path.join(HERE, "..", "..", "runtime", "recomp64_cpu"))
 CF, PF, AF, ZF, SF, OF = (FLAG_BITS[f] for f in ("cf", "pf", "af", "zf", "sf", "of"))
@@ -143,6 +144,55 @@ int main(void) {
 """
 
 
+# Modules of several bodies: (what, {offset from BASE: code}, {offset: expected mask after remask_body}). A body's
+# code is lifted as its whole extent; the cmp in each is at the body's first byte.
+MODULES = [
+    ("a jump to a body that writes the flags first: only what the branch itself reads",
+     {0x000: "4839d1 0f87f7000000 c3",           # cmp rcx, rdx / ja +0x100 / ret
+      0x100: "31c0 c3"},                         # xor eax, eax / ret
+     {0x000: CF | ZF}),
+    ("a jump to a body that reads SF at its entry keeps SF too",
+     {0x000: "4839d1 0f87f7000000 c3",
+      0x100: "7801 90 c3"},                      # js +1 / nop / ret
+     {0x000: CF | ZF | SF}),
+    ("two bodies jumping to each other settle: the jb at B's entry reads CF, A's cmp writes all",
+     {0x000: "4839d1 0f87f7000000 c3",
+      0x100: "0f82fafeffff 31c0 c3"},            # jb -> A / xor / ret
+     {0x000: CF | ZF}),
+    ("a jump to an address no body starts at keeps every flag",
+     {0x000: "4839d1 0f87f7010000 c3"},          # ja +0x200: nothing there
+     {0x000: ALL_FLAGS}),
+    ("an extent that ends falls into the body at the next address, which writes the flags first",
+     {0x300: "4839d1",
+      0x303: "31c0 c3"},
+     {0x300: 0}),
+    ("... and into one that reads OF there keeps OF",
+     {0x300: "4839d1",
+      0x303: "7001 90 c3"},                      # jo +1
+     {0x300: OF}),
+]
+
+
+def check_modules():
+    bad = 0
+    for what, bodies, want in MODULES:
+        lf = Lifter(image_size=0x10000, image_base=0x140000000, dead_flags=True)
+        texts = {BASE + off: lf.lift_function(bytes.fromhex(code.replace(" ", "")), BASE + off)
+                 for off, code in bodies.items()}
+        entry = module_flag_entries(lf.flag_summaries)
+        got = {}
+        for va, text in texts.items():
+            for line in remask_body(text, lf.flag_summaries[va], entry).splitlines():
+                m = re.search(r"flags_\w+?_m\(c, 0x([0-9A-F]+)u,.*/\* ([0-9A-F]{12}):", line)
+                if m:
+                    got[int(m.group(2), 16)] = int(m.group(1), 16)
+        wrong = {hex(BASE + k): (hex(got.get(BASE + k, -1)), hex(v)) for k, v in want.items() if got.get(BASE + k) != v}
+        if wrong:
+            print("FAIL %s: got/expected %s" % (what, wrong))
+            bad += 1
+    return bad
+
+
 def check_helpers():
     clang = os.environ.get("CLANG") or shutil.which("clang")
     if not clang:
@@ -161,7 +211,7 @@ def check_helpers():
 
 
 def main():
-    bad = check_masks() + check_helpers()
+    bad = check_masks() + check_modules() + check_helpers()
     print("FAIL" if bad else "ok")
     return 1 if bad else 0
 

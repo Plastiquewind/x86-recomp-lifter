@@ -289,7 +289,7 @@
       },
       {
         "path": "reference/pcrecomp/tools/lift/generate64.py",
-        "sha256": "b0a0f659fbf5932207fd34b217e12c174d27e3e1d17aeb5c4036d5529ec84475"
+        "sha256": "6b4d696acef000d5dfc90a598e15e9e818ad4bd2012c0eda70769bd02062d43d"
       },
       {
         "path": "reference/pcrecomp/tools/lift/lift16.py",
@@ -313,7 +313,7 @@
       },
       {
         "path": "reference/pcrecomp/tools/lift/lift64_cpu.py",
-        "sha256": "b6d3f9de9286438151f1ad9a18136452d13bf222bd3cab00b349fc1c08d4ea8e"
+        "sha256": "d25208a82f067bea835dad2e35662432547a03e698b5381c3121abd2aba7737c"
       },
       {
         "path": "reference/pcrecomp/tools/lift/name_lift.py",
@@ -345,7 +345,7 @@
       },
       {
         "path": "reference/pcrecomp/tools/lift/test_dead_flags64.py",
-        "sha256": "73c99ac5f92bb54907f5882b3c9157b7cca4d91b433da14919910fdb77beedf1"
+        "sha256": "0fdb45d5858bd0a2c2fcd7012d138161f6870f95dc2e093752ac69a37b406747"
       },
       {
         "path": "reference/pcrecomp/tools/lift/test_dos_hooks.py",
@@ -499,7 +499,7 @@
     "fork": {
       "url": "https://github.com/Plastiquewind/pcrecomp.git",
       "branch": "android-port-fixes",
-      "note": "The vendored files are upstream 904ac31 plus that branch's commits: lift32.py, lift32_sse.py and eh32.py from the first; the x86-64 lifter (lift64_cpu.py, generate64.py, difftest64.py, difftest64.asm, test_lock64.py, test_restrict64.py, test_dead_flags64.py, the fprem64 probe and runtime/recomp64_cpu/cpu64.h) from the commits after it, up to 2390b8f (dead-flag elimination). The branch stores those with LF line endings; lift64_cpu.py, generate64.py and cpu64.h keep CRLF here, as pinned."
+      "note": "The vendored files are upstream 904ac31 plus that branch's commits: lift32.py, lift32_sse.py and eh32.py from the first; the x86-64 lifter (lift64_cpu.py, generate64.py, difftest64.py, difftest64.asm, test_lock64.py, test_restrict64.py, test_dead_flags64.py, the fprem64 probe and runtime/recomp64_cpu/cpu64.h) from the commits after it, up to 0af7d18 (flag liveness across bodies). The branch stores those with LF line endings; lift64_cpu.py, generate64.py and cpu64.h keep CRLF here, as pinned."
     }
   },
   "checked_lifter": {

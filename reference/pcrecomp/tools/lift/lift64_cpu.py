@@ -347,6 +347,9 @@ def strip_bnd(insns):
 #
 # Everything the pass cannot see is treated as reading all flags: a jump out of the body (a tail jump, or a
 # fall-through into the next extent, which may be the same function split in two), an indirect jump, a lift error.
+# A jump out of the body to a literal address can do better once the whole module is lifted: the body it enters
+# reads only the flags live at that body's entry. module_flag_entries() works those out for every body at once (the
+# bodies jump to each other, in loops too), and remask_body() then narrows the masks a body was lifted with.
 # Two things are assumed, as the x64 calling convention makes the status flags volatile across calls: a callee does
 # not read the flags its caller left (a `call` reads none), and a caller does not read the flags a callee leaves
 # (nothing is live after `ret`). Compiled code relies on neither. Lifter(dead_flags=False), the default, emits every
@@ -357,6 +360,7 @@ _FLAG_FIELD = re.compile(r'\bc->(cf|pf|af|zf|sf|of)\b')
 _MASKABLE = re.compile(r'\bflags_(add|adc|sub|sbb|logicz|incs|decs)\(c, ')
 _CALLED = re.compile(r'\b([A-Za-z_]\w*)\s*\(')
 _LOCAL_GOTO = re.compile(r'\bgoto L_([0-9A-F]{12});')
+_EXIT = re.compile(r'\bdispatch(?:_jmp)?\(c, 0x([0-9A-Fa-f]+)ull\); return;')
 # Instructions that write these flags whatever their operands, through one of the masked helpers.
 _FLAG_DEFS = dict.fromkeys(('add', 'sub', 'cmp', 'and', 'or', 'xor', 'test', 'neg', 'adc', 'sbb'), ALL_FLAGS)
 _FLAG_DEFS.update(dict.fromkeys(('inc', 'dec'), ALL_FLAGS & ~FLAG_BITS['cf']))
@@ -404,62 +408,159 @@ def cpu64_flag_readers(path=None):
 _FLAG_READERS = None
 
 
-def flag_liveness(insns, texts):
-    """Per instruction, the flags its helpers must store: those a later instruction may read before they are written
-    again, and those it reads itself. texts[k] is the C the lifter emitted for insns[k]."""
+class FlagSummary:
+    """What the liveness pass needs of one lifted body, kept small enough to hold for every body of a module: per
+    instruction (by index) the flags it reads (use) and names in its own C (own), writes for sure (kill), whether it
+    falls through to the next one (ft), its local branch targets (br, by index), the flags live after it whatever
+    follows (fixed), and the literal addresses it leaves the body for (exits)."""
+    __slots__ = ('addrs', 'use', 'own', 'kill', 'fixed', 'ft', 'br', 'exits')
+
+    def __init__(self, n):
+        from array import array
+        self.addrs = array('Q', bytes(8 * n))
+        self.use, self.own, self.kill, self.fixed = (array('H', bytes(2 * n)) for _ in range(4))
+        self.ft = bytearray(n)
+        self.br, self.exits = {}, {}
+
+    def exit_targets(self):
+        return {a for ts in self.exits.values() for a in ts}
+
+
+def flag_summary(insns, texts):
+    """The FlagSummary of a body: texts[k] is the C the lifter emitted for insns[k]."""
     global _FLAG_READERS
     if _FLAG_READERS is None:
         _FLAG_READERS = cpu64_flag_readers()
     n = len(insns)
+    s = FlagSummary(n)
     index = {ins.address: k for k, ins in enumerate(insns)}
-    use, own, kill, succ, fixed = [0] * n, [0] * n, [0] * n, [], [0] * n
     for k, ins in enumerate(insns):
         t = texts[k]
+        s.addrs[k] = ins.address
         parts = ins.mnemonic.split()
         base = parts[-1]
         # Flags the instruction's own C names. A helper reads its inputs before it stores, so the flags only a
         # helper reads (adc's CF) are live before the instruction but need not be stored by it.
+        own = 0
         for f in _FLAG_FIELD.finditer(t):
-            own[k] |= FLAG_BITS[f.group(1)]
-        u = own[k]
+            own |= FLAG_BITS[f.group(1)]
+        u = own
         for callee in _CALLED.findall(t):
             u |= _FLAG_READERS.get(callee, 0)
-        use[k] = u
+        s.use[k] = u
         if len(_MASKABLE.findall(t)) > 1:
-            own[k] |= u          # one helper may read what another one of the same instruction stores
+            own |= u             # one helper may read what another one of the same instruction stores
+        s.own[k] = own
         if base in _FLAG_DEFS and (len(parts) == 1 or parts[:-1] == ['lock']) and _MASKABLE.search(t):
-            kill[k] = _FLAG_DEFS[base]
-        s = []
+            s.kill[k] = _FLAG_DEFS[base]
+        fixed = 0
         if 'goto _ljump' in t or 'RECOMP_TODO' in t:
-            fixed[k] = ALL_FLAGS
+            fixed = ALL_FLAGS
+        br = []
         for g in _LOCAL_GOTO.findall(t):
             a = int(g, 16)
             if a in index:
-                s.append(index[a])
+                br.append(index[a])
             else:
-                fixed[k] = ALL_FLAGS
+                fixed = ALL_FLAGS
+        if br:
+            s.br[k] = tuple(br)
         if 'return;' in t and base not in ('ret', 'retn'):
-            fixed[k] = ALL_FLAGS
+            # A jump out of the body to a literal address leaves for that body; any other return is unknown.
+            exits = _EXIT.findall(t)
+            if len(exits) == t.count('return;'):
+                s.exits[k] = tuple(int(a, 16) for a in exits)
+            else:
+                fixed = ALL_FLAGS
         if base not in _ENDS_BLOCK:
             if k + 1 < n:
-                s.append(k + 1)
-            else:
-                fixed[k] = ALL_FLAGS
-        succ.append(s)
-    live_out = list(fixed)
+                s.ft[k] = 1
+            else:                # the extent ends: lift_function falls through to the next instruction's address
+                s.exits[k] = s.exits.get(k, ()) + (ins.address + ins.size,)
+        s.fixed[k] = fixed
+    return s
+
+
+def flag_solve(s, exit_live=None):
+    """(the mask each instruction's helpers store, the flags live at the body's entry). exit_live(address) is what the
+    body at that address reads at its entry; None, or no exit_live, means every flag."""
+    n = len(s.addrs)
+    live_out = list(s.fixed)
+    for k, ts in s.exits.items():
+        for a in ts:
+            v = exit_live(a) if exit_live else None
+            live_out[k] |= ALL_FLAGS if v is None else v
+    base_out = list(live_out)
+    use, kill = s.use, s.kill
     live_in = [use[k] | (live_out[k] & ~kill[k]) for k in range(n)]
     changed = True
     while changed:
         changed = False
         for k in range(n - 1, -1, -1):
-            o = fixed[k]
-            for j in succ[k]:
+            o = base_out[k]
+            if s.ft[k]:
+                o |= live_in[k + 1]
+            for j in s.br.get(k, ()):
                 o |= live_in[j]
             if o != live_out[k]:
                 live_out[k] = o
                 live_in[k] = use[k] | (o & ~kill[k])
                 changed = True
-    return [live_out[k] | own[k] for k in range(n)]
+    return [live_out[k] | s.own[k] for k in range(n)], (live_in[0] if n else 0)
+
+
+def flag_liveness(insns, texts):
+    """Per instruction, the flags its helpers must store: those a later instruction may read before they are written
+    again, and those it reads itself. Every jump out of the body keeps all flags."""
+    return flag_solve(flag_summary(insns, texts))[0]
+
+
+def module_flag_entries(summaries):
+    """{body address: the flags live at its entry}, for every body in summaries ({address: FlagSummary}) at once.
+    A jump to an address with no summary keeps all flags. Starts from nothing live and re-solves a body whenever a
+    body it jumps to gains a flag, so loops between bodies settle on the least solution, which is the right one."""
+    from collections import deque
+    entry = dict.fromkeys(summaries, 0)
+    users = {}
+    for va, s in summaries.items():
+        for a in s.exit_targets():
+            if a in summaries:
+                users.setdefault(a, []).append(va)
+    work, queued = deque(summaries), set(summaries)
+    while work:
+        va = work.popleft()
+        queued.discard(va)
+        e = flag_solve(summaries[va], entry.get)[1]
+        if e != entry[va]:
+            entry[va] = e
+            for u in users.get(va, ()):
+                if u not in queued:
+                    work.append(u)
+                    queued.add(u)
+    return entry
+
+
+_MASKED_LINE = re.compile(r'flags_(\w+?)_m\(c, 0x([0-9A-F]+)u, (?=.*/\* ([0-9A-F]{12}):)')
+
+
+def remask_body(text, summary, entry):
+    """A body lifted with every exit keeping all flags, its masks narrowed to what the bodies it jumps to read at
+    their entries (entry: module_flag_entries). A mask only ever loses flags."""
+    masks = flag_solve(summary, entry.get)[0]
+    at = {a: k for k, a in enumerate(summary.addrs)}
+    out = []
+    for line in text.split('\n'):
+        if 'flags_' in line:
+            m = _MASKED_LINE.search(line)
+            if m:
+                k = at.get(int(m.group(3), 16))
+                if k is not None:
+                    old = int(m.group(2), 16)
+                    new = masks[k]
+                    assert not new & ~old, 'a mask gained flags at %s' % m.group(3)
+                    line = _MASKED_LINE.sub(lambda q: 'flags_%s_m(c, 0x%Xu, ' % (q.group(1), new), line)
+        out.append(line)
+    return '\n'.join(out)
 
 
 def mask_flags(lines, live):
@@ -474,6 +575,7 @@ class Lifter:
         self.image_hi = self.image_lo + image_size
         self.read_va = read_va            # (va, n) -> bytes
         self.dead_flags = dead_flags      # masked flag helpers (flag_liveness)
+        self.flag_summaries = {}          # body address: FlagSummary, for module_flag_entries (dead_flags only)
         self.func_start = 0
         self.func_end = 0
         self.jumptables = {}
@@ -2163,8 +2265,11 @@ class Lifter:
             except Exception as e:
                 translated.append([_todo(ins.address, '%s %s [%s]'
                                          % (ins.mnemonic, ins.op_str, type(e).__name__))])
-        live = (flag_liveness(insns, ['\n'.join(t) for t in translated])
-                if self.dead_flags and not has_eh else None)
+        live = None
+        if self.dead_flags and not has_eh:
+            summary = flag_summary(insns, ['\n'.join(t) for t in translated])
+            live = flag_solve(summary)[0]
+            self.flag_summaries[start] = summary
         for k, ins in enumerate(insns):
             if ins.address in labels:
                 out.append('L_%012X:' % ins.address)

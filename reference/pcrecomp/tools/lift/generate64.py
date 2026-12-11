@@ -492,6 +492,18 @@ def main():
         print('[*] catalog closed after %d rounds, %d entries added (%d total)'
               % (rounds, added_total, len(bounds)))
 
+    # Flags across bodies: a jump from one body into another keeps only the flags the body it enters reads at its
+    # entry, worked out for the whole module at once; then each body's masks are narrowed to that.
+    if dead_flags and lf.flag_summaries:
+        t1 = time.time()
+        flag_entry = lift64_cpu.module_flag_entries(lf.flag_summaries)
+        for va, body in bodies.items():
+            s = lf.flag_summaries.get(va)
+            if s is not None:
+                bodies[va] = lift64_cpu.remask_body(body, s, flag_entry)
+        print('[*] flags across bodies: %d bodies, %d enter with no flag live (%.0f s)'
+              % (len(flag_entry), sum(1 for v in flag_entry.values() if not v), time.time() - t1), flush=True)
+
     entries = []
     chunk = []
     file_idx = 0
