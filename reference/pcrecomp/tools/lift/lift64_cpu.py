@@ -563,6 +563,87 @@ def remask_body(text, summary, entry):
     return '\n'.join(out)
 
 
+# ---- flags in locals ----------------------------------------------------------
+#
+# Masks drop the flag stores nothing reads, but a flag that is read keeps its store: `cmp` then `je` writes ZF to the
+# CPU and reads it back, and the C compiler cannot drop that store either, because the CPU outlives the body. Yet the
+# liveness pass already assumes that no flag crosses a call or a `ret`, so the only flags another body can see are
+# those live where this body jumps into another one. localize_flags() therefore gives a body its own
+# RECOMP64_FLAGS F, which never escapes once the helpers are inlined, so the compiler keeps the flags in host
+# registers or drops them. F is read from the CPU at the entry for the flags live there, and written back before each
+# jump out of the body for the flags live at that jump. Calls and returns copy nothing, which is the same assumption
+# the masks already make.
+_FLAG_HELPER_MACRO = re.compile(r'^#define (\w+)\(c\b[^)]*\)[^\n]*\bRECOMP64_FL\(c\)', re.M)
+_EXIT_STMT = re.compile(r'((?:L_[0-9A-F]{12}|dispatch(?:_jmp)?)\(c(?:, [^;]*?)?\); return;)')
+_ADDR_COMMENT = re.compile(r'/\* ([0-9A-F]{12}):')
+_FLAG_HELPERS = None
+
+
+def cpu64_flag_helpers(path=None):
+    """(the flag helpers that take a RECOMP64_FLAGS or a CPU through RECOMP64_FL, the helpers that take only a CPU and
+    name a status flag): a body that calls one of the second kind keeps its flags in the CPU."""
+    path = path or os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'runtime', 'recomp64_cpu',
+                                'cpu64.h')
+    with open(path) as f:
+        text = f.read()
+    either = set(_FLAG_HELPER_MACRO.findall(text))
+    cpu_only = set()
+    for m in re.finditer(r'^static inline [^\n;{]*?\b(\w+)\s*\(([^)]*)\)\s*\{', text, re.M):
+        if m.group(1) in either or 'CPU' not in m.group(2) or m.group(1) in ('flags_to_cpu', 'flags_from_cpu'):
+            continue
+        depth, i = 1, m.end()
+        while depth and i < len(text):
+            depth += {'{': 1, '}': -1}.get(text[i], 0)
+            i += 1
+        body = text[m.end():i]
+        if _FLAG_FIELD.search(body) or any(h in either for h in _CALLED.findall(body)):
+            cpu_only.add(m.group(1))
+    return either, cpu_only
+
+
+def localize_flags(text, summary, entry):
+    """A lifted body with its status flags in a local (see above), or the body unchanged when it uses a flag in a
+    way the local cannot follow. summary is the body's FlagSummary, entry module_flag_entries() (or {})."""
+    global _FLAG_HELPERS
+    if _FLAG_HELPERS is None:
+        _FLAG_HELPERS = cpu64_flag_helpers()
+    either, cpu_only = _FLAG_HELPERS
+    called = set(_CALLED.findall(text))
+    if called & cpu_only or 'ES3_EH_' in text or text.startswith('/* ERROR'):
+        return text
+    masks, entry_live = flag_solve(summary, entry.get)
+    at = {a: k for k, a in enumerate(summary.addrs)}
+    helper_arg = re.compile(r'\b(%s)\(c(?=[,)])' % '|'.join(sorted(either, key=len, reverse=True)))
+    lines = text.split('\n')
+    if len(lines) < 3 or not lines[1] == '{':
+        return text
+    out = lines[:2] + ['    RECOMP64_FLAGS F = {0};']
+    if entry_live:
+        out.append('    flags_from_cpu(&F, c, 0x%Xu);' % entry_live)
+    last = masks[-1] if masks else ALL_FLAGS
+    for line in lines[2:]:
+        if 'c->' in line:
+            line = _FLAG_FIELD.sub(r'F.\1', line)
+        if '(c' in line:
+            line = helper_arg.sub(r'\1(&F', line)
+        if 'return;' in line:
+            m = _ADDR_COMMENT.search(line)
+            if m:
+                k = at.get(int(m.group(1), 16))
+                live = ALL_FLAGS if k is None else masks[k]
+            elif line.startswith('    dispatch(c, '):
+                live = last                  # the extent ends: the last instruction falls through
+            else:
+                live = ALL_FLAGS             # the local jump's fall-back to the dispatcher
+            if live:
+                line = _EXIT_STMT.sub(lambda q: '{ flags_to_cpu(c, &F, 0x%Xu); %s }' % (live, q.group(1)), line)
+        out.append(line)
+    res = '\n'.join(out)
+    if _FLAG_FIELD.search(res) or helper_arg.search(res):
+        return text
+    return res
+
+
 def mask_flags(lines, live):
     """An instruction's flag helpers in their masked form, storing only the flags in `live`."""
     sub = r'flags_\1_m(c, 0x%Xu, ' % live
@@ -2283,7 +2364,7 @@ class Lifter:
                 # function that may be two thousand bytes long. Per instruction
                 # would be exact and cost far more; per block is free next to
                 # the dispatch it already went through.
-                out.append('    c->rip = 0x%Xull;' % ins.address)
+                out.append('    RECOMP64_BLOCK_PC(0x%Xull);' % ins.address)
             lines = translated[k]
             if live is not None:
                 lines = mask_flags(lines, live[k])

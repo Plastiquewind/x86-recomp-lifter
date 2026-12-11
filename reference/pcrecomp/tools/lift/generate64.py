@@ -35,11 +35,14 @@ This file also closes the catalog; see the note in main().
 
 Usage:
   py -3.11 generate64.py <game.exe> <funcs.txt> <outdir> [--split N] [--hle-base ADDR] [--all-flags]
+                  [--flags-in-cpu] [--dispatch-calls]
 
 --hle-base: where this image's import sentinels start (default 0xE5E30000). Every image loaded into one process
 needs its own range, so the dispatcher can tell whose import a sentinel is.
 --all-flags: store every status flag an instruction writes, instead of only those a later instruction can read
 (dead-flag elimination in lift64_cpu.py; it assumes the x64 convention that flags are not passed across calls).
+--flags-in-cpu: keep each body's status flags in the CPU, instead of in a local copied to the CPU only before a
+jump into another body (flags in locals in lift64_cpu.py).
 """
 
 import bisect
@@ -329,6 +332,11 @@ def main():
     dead_flags = '--all-flags' not in argv
     if not dead_flags:
         argv.remove('--all-flags')
+    # Each body keeps its status flags in a local, copied to the CPU only where another body may read them
+    # (lift64_cpu.localize_flags). --flags-in-cpu keeps them in the CPU (for comparing the two); --all-flags does too.
+    local_flags = '--flags-in-cpu' not in argv
+    if not local_flags:
+        argv.remove('--flags-in-cpu')
     if '--hle-base' in argv:
         global HLE_BASE
         i = argv.index('--hle-base')
@@ -500,9 +508,15 @@ def main():
         for va, body in bodies.items():
             s = lf.flag_summaries.get(va)
             if s is not None:
-                bodies[va] = lift64_cpu.remask_body(body, s, flag_entry)
+                body = lift64_cpu.remask_body(body, s, flag_entry)
+                if local_flags:
+                    body = lift64_cpu.localize_flags(body, s, flag_entry)
+                bodies[va] = body
         print('[*] flags across bodies: %d bodies, %d enter with no flag live (%.0f s)'
               % (len(flag_entry), sum(1 for v in flag_entry.values() if not v), time.time() - t1), flush=True)
+        if local_flags:
+            print('[*] flags in locals: %d bodies' % sum(1 for b in bodies.values() if 'RECOMP64_FLAGS F' in b),
+                  flush=True)
 
     entries = []
     chunk = []

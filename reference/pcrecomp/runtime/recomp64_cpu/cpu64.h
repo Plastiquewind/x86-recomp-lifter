@@ -38,11 +38,27 @@ typedef CPU64_ALIGN16 union {
     uint64_t u64[2];
 } XMM;
 
+/* The six status flags. A lifted body may keep them in a local of this type instead of in its CPU (lift64_cpu.py,
+ * flags in locals): the compiler then holds them in host registers, or drops the ones nothing reads, where a store to
+ * the CPU must stay because the CPU outlives the body. The flag helpers take either one (RECOMP64_FL). */
+/* may_alias: a helper writes a CPU's flags through &c->fl while the body reads c->zf, so both must be seen as the
+ * same bytes whatever type-based alias analysis makes of the two paths. */
+#if defined(__GNUC__) || defined(__clang__)
+typedef struct __attribute__((__may_alias__)) RECOMP64_FLAGS { uint8_t cf, pf, af, zf, sf, of; } RECOMP64_FLAGS;
+#else
+typedef struct RECOMP64_FLAGS { uint8_t cf, pf, af, zf, sf, of; } RECOMP64_FLAGS;
+#endif
+
 typedef struct CPU {
     uint64_t rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi;
     uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
     uint64_t rip;
-    uint8_t cf, pf, af, zf, sf, of, df;
+    /* The status flags, as one RECOMP64_FLAGS too (&c->fl) for the flag helpers below. */
+    union {
+        struct { uint8_t cf, pf, af, zf, sf, of; };
+        RECOMP64_FLAGS fl;
+    };
+    uint8_t df;
     uint32_t mxcsr;
     /* xmm[16] is scratch: the VEX three-operand forms compute into it, so the destination can alias a source. */
     XMM xmm[17];
@@ -118,6 +134,17 @@ static inline void recomp64_dispatch_site(CPU *c, uint64_t target, const recomp6
 /* An instruction the lifter could not translate. Never returns. */
 void recomp_todo(uint64_t address, const char *what);
 #define RECOMP_TODO(address, what) recomp_todo((address), (what))
+
+/* The guest PC at each block leader of a lifted body, for the fault handler to name: a fault in lifted code reports
+ * a host address, with no way back to the guest instruction. A body also stores its own address at its entry, and
+ * the return address after each call, whatever this macro does. A build that can do without the block address, and
+ * the stores to it at every branch target, defines RECOMP64_NO_BLOCK_PC: a fault is then placed within the function
+ * and after the last call it made. */
+#ifdef RECOMP64_NO_BLOCK_PC
+#define RECOMP64_BLOCK_PC(pc) ((void)0)
+#else
+#define RECOMP64_BLOCK_PC(pc) (c->rip = (pc))
+#endif
 
 #define GVA(a) ((uint64_t)(a))
 
@@ -363,6 +390,15 @@ static inline void fpu_remainder(CPU *c, int nearest)
     fpu_st_set(c, 0, r);
 }
 
+/* The flags a flag helper works on: those of a CPU, or a body's own RECOMP64_FLAGS. Each helper below is also a macro
+ * of the same name that takes either; inside the macro the name is the function. */
+#define RECOMP64_FL(x) _Generic((x), CPU *: &((CPU *)(x))->fl, default: (x))
+
+/* A body that keeps its flags in a local copies them to and from its CPU where another body may read them, only the
+ * flags in `live` (RF_* bits). */
+static inline void flags_to_cpu(CPU *c, const RECOMP64_FLAGS *f, unsigned live);
+static inline void flags_from_cpu(RECOMP64_FLAGS *f, const CPU *c, unsigned live);
+
 /* RFLAGS as the PUSHF / POPF instructions see them. Bit 1 is always set. */
 static inline uint64_t eflags_pack(const CPU *c)
 {
@@ -392,7 +428,26 @@ static inline uint64_t sign_bit(int sz) { return (uint64_t)1 << (8 * sz - 1); }
 #define RF_OF 0x800u
 #define RF_ALL (RF_CF | RF_PF | RF_AF | RF_ZF | RF_SF | RF_OF)
 
-static inline void flags_szp_m(CPU *c, unsigned live, uint64_t r, int sz)
+static inline void flags_to_cpu(CPU *c, const RECOMP64_FLAGS *f, unsigned live)
+{
+    if (live & RF_CF) c->cf = f->cf;
+    if (live & RF_PF) c->pf = f->pf;
+    if (live & RF_AF) c->af = f->af;
+    if (live & RF_ZF) c->zf = f->zf;
+    if (live & RF_SF) c->sf = f->sf;
+    if (live & RF_OF) c->of = f->of;
+}
+static inline void flags_from_cpu(RECOMP64_FLAGS *f, const CPU *c, unsigned live)
+{
+    if (live & RF_CF) f->cf = c->cf;
+    if (live & RF_PF) f->pf = c->pf;
+    if (live & RF_AF) f->af = c->af;
+    if (live & RF_ZF) f->zf = c->zf;
+    if (live & RF_SF) f->sf = c->sf;
+    if (live & RF_OF) f->of = c->of;
+}
+
+static inline void flags_szp_m(RECOMP64_FLAGS *c, unsigned live, uint64_t r, int sz)
 {
     if (live & RF_PF) {
         uint8_t low = (uint8_t)r, p = 1;
@@ -402,8 +457,9 @@ static inline void flags_szp_m(CPU *c, unsigned live, uint64_t r, int sz)
     if (live & RF_ZF) c->zf = r == 0;
     if (live & RF_SF) c->sf = (r & sign_bit(sz)) != 0;
 }
+#define flags_szp_m(c, ...) flags_szp_m(RECOMP64_FL(c), __VA_ARGS__)
 
-static inline uint64_t flags_add_m(CPU *c, unsigned live, uint64_t a, uint64_t b, int sz)
+static inline uint64_t flags_add_m(RECOMP64_FLAGS *c, unsigned live, uint64_t a, uint64_t b, int sz)
 {
     uint64_t m = size_mask(sz), x = a & m, y = b & m, r = (x + y) & m;
     if (live & RF_CF) c->cf = r < x;
@@ -412,8 +468,9 @@ static inline uint64_t flags_add_m(CPU *c, unsigned live, uint64_t a, uint64_t b
     flags_szp_m(c, live, r, sz);
     return r;
 }
+#define flags_add_m(c, ...) flags_add_m(RECOMP64_FL(c), __VA_ARGS__)
 
-static inline uint64_t flags_adc_m(CPU *c, unsigned live, uint64_t a, uint64_t b, int sz)
+static inline uint64_t flags_adc_m(RECOMP64_FLAGS *c, unsigned live, uint64_t a, uint64_t b, int sz)
 {
     uint64_t m = size_mask(sz), x = a & m, y = b & m, ci = c->cf ? 1 : 0;
     uint64_t r = (x + y + ci) & m;
@@ -423,8 +480,9 @@ static inline uint64_t flags_adc_m(CPU *c, unsigned live, uint64_t a, uint64_t b
     flags_szp_m(c, live, r, sz);
     return r;
 }
+#define flags_adc_m(c, ...) flags_adc_m(RECOMP64_FL(c), __VA_ARGS__)
 
-static inline uint64_t flags_sub_m(CPU *c, unsigned live, uint64_t a, uint64_t b, int sz)
+static inline uint64_t flags_sub_m(RECOMP64_FLAGS *c, unsigned live, uint64_t a, uint64_t b, int sz)
 {
     uint64_t m = size_mask(sz), x = a & m, y = b & m, r = (x - y) & m;
     if (live & RF_CF) c->cf = x < y;
@@ -433,8 +491,9 @@ static inline uint64_t flags_sub_m(CPU *c, unsigned live, uint64_t a, uint64_t b
     flags_szp_m(c, live, r, sz);
     return r;
 }
+#define flags_sub_m(c, ...) flags_sub_m(RECOMP64_FL(c), __VA_ARGS__)
 
-static inline uint64_t flags_sbb_m(CPU *c, unsigned live, uint64_t a, uint64_t b, int sz)
+static inline uint64_t flags_sbb_m(RECOMP64_FLAGS *c, unsigned live, uint64_t a, uint64_t b, int sz)
 {
     uint64_t m = size_mask(sz), x = a & m, y = b & m, bi = c->cf ? 1 : 0;
     uint64_t r = (x - y - bi) & m;
@@ -444,9 +503,10 @@ static inline uint64_t flags_sbb_m(CPU *c, unsigned live, uint64_t a, uint64_t b
     flags_szp_m(c, live, r, sz);
     return r;
 }
+#define flags_sbb_m(c, ...) flags_sbb_m(RECOMP64_FL(c), __VA_ARGS__)
 
 /* AND, OR, XOR, TEST: CF and OF clear, AF undefined (cleared here). */
-static inline uint64_t flags_logicz_m(CPU *c, unsigned live, uint64_t v, int sz)
+static inline uint64_t flags_logicz_m(RECOMP64_FLAGS *c, unsigned live, uint64_t v, int sz)
 {
     uint64_t r = v & size_mask(sz);
     if (live & RF_CF) c->cf = 0;
@@ -455,9 +515,10 @@ static inline uint64_t flags_logicz_m(CPU *c, unsigned live, uint64_t v, int sz)
     flags_szp_m(c, live, r, sz);
     return r;
 }
+#define flags_logicz_m(c, ...) flags_logicz_m(RECOMP64_FL(c), __VA_ARGS__)
 
 /* INC and DEC leave CF alone. */
-static inline uint64_t flags_incs_m(CPU *c, unsigned live, uint64_t x, int sz)
+static inline uint64_t flags_incs_m(RECOMP64_FLAGS *c, unsigned live, uint64_t x, int sz)
 {
     uint64_t m = size_mask(sz), v = x & m, r = (v + 1) & m;
     if (live & RF_OF) c->of = v == (sign_bit(sz) - 1);
@@ -465,8 +526,9 @@ static inline uint64_t flags_incs_m(CPU *c, unsigned live, uint64_t x, int sz)
     flags_szp_m(c, live, r, sz);
     return r;
 }
+#define flags_incs_m(c, ...) flags_incs_m(RECOMP64_FL(c), __VA_ARGS__)
 
-static inline uint64_t flags_decs_m(CPU *c, unsigned live, uint64_t x, int sz)
+static inline uint64_t flags_decs_m(RECOMP64_FLAGS *c, unsigned live, uint64_t x, int sz)
 {
     uint64_t m = size_mask(sz), v = x & m, r = (v - 1) & m;
     if (live & RF_OF) c->of = v == sign_bit(sz);
@@ -474,20 +536,29 @@ static inline uint64_t flags_decs_m(CPU *c, unsigned live, uint64_t x, int sz)
     flags_szp_m(c, live, r, sz);
     return r;
 }
+#define flags_decs_m(c, ...) flags_decs_m(RECOMP64_FL(c), __VA_ARGS__)
 
-static inline void flags_szp(CPU *c, uint64_t r, int sz) { flags_szp_m(c, RF_ALL, r, sz); }
-static inline uint64_t flags_add(CPU *c, uint64_t a, uint64_t b, int sz) { return flags_add_m(c, RF_ALL, a, b, sz); }
-static inline uint64_t flags_adc(CPU *c, uint64_t a, uint64_t b, int sz) { return flags_adc_m(c, RF_ALL, a, b, sz); }
-static inline uint64_t flags_sub(CPU *c, uint64_t a, uint64_t b, int sz) { return flags_sub_m(c, RF_ALL, a, b, sz); }
-static inline uint64_t flags_sbb(CPU *c, uint64_t a, uint64_t b, int sz) { return flags_sbb_m(c, RF_ALL, a, b, sz); }
-static inline uint64_t flags_logicz(CPU *c, uint64_t v, int sz) { return flags_logicz_m(c, RF_ALL, v, sz); }
-static inline uint64_t flags_incs(CPU *c, uint64_t x, int sz) { return flags_incs_m(c, RF_ALL, x, sz); }
-static inline uint64_t flags_decs(CPU *c, uint64_t x, int sz) { return flags_decs_m(c, RF_ALL, x, sz); }
+static inline void flags_szp(RECOMP64_FLAGS *c, uint64_t r, int sz) { flags_szp_m(c, RF_ALL, r, sz); }
+#define flags_szp(c, ...) flags_szp(RECOMP64_FL(c), __VA_ARGS__)
+static inline uint64_t flags_add(RECOMP64_FLAGS *c, uint64_t a, uint64_t b, int sz) { return flags_add_m(c, RF_ALL, a, b, sz); }
+#define flags_add(c, ...) flags_add(RECOMP64_FL(c), __VA_ARGS__)
+static inline uint64_t flags_adc(RECOMP64_FLAGS *c, uint64_t a, uint64_t b, int sz) { return flags_adc_m(c, RF_ALL, a, b, sz); }
+#define flags_adc(c, ...) flags_adc(RECOMP64_FL(c), __VA_ARGS__)
+static inline uint64_t flags_sub(RECOMP64_FLAGS *c, uint64_t a, uint64_t b, int sz) { return flags_sub_m(c, RF_ALL, a, b, sz); }
+#define flags_sub(c, ...) flags_sub(RECOMP64_FL(c), __VA_ARGS__)
+static inline uint64_t flags_sbb(RECOMP64_FLAGS *c, uint64_t a, uint64_t b, int sz) { return flags_sbb_m(c, RF_ALL, a, b, sz); }
+#define flags_sbb(c, ...) flags_sbb(RECOMP64_FL(c), __VA_ARGS__)
+static inline uint64_t flags_logicz(RECOMP64_FLAGS *c, uint64_t v, int sz) { return flags_logicz_m(c, RF_ALL, v, sz); }
+#define flags_logicz(c, ...) flags_logicz(RECOMP64_FL(c), __VA_ARGS__)
+static inline uint64_t flags_incs(RECOMP64_FLAGS *c, uint64_t x, int sz) { return flags_incs_m(c, RF_ALL, x, sz); }
+#define flags_incs(c, ...) flags_incs(RECOMP64_FL(c), __VA_ARGS__)
+static inline uint64_t flags_decs(RECOMP64_FLAGS *c, uint64_t x, int sz) { return flags_decs_m(c, RF_ALL, x, sz); }
+#define flags_decs(c, ...) flags_decs(RECOMP64_FL(c), __VA_ARGS__)
 
 /* Shifts and rotates. The count is masked to 6 bits (5 below 64-bit); a zero count leaves the value and the flags. */
 static inline unsigned count_mask(uint64_t cnt, int sz) { return (unsigned)(cnt & (sz == 8 ? 63u : 31u)); }
 
-static inline uint64_t op_shl(CPU *c, uint64_t v, uint64_t cnt, int sz)
+static inline uint64_t op_shl(RECOMP64_FLAGS *c, uint64_t v, uint64_t cnt, int sz)
 {
     uint64_t m = size_mask(sz), x = v & m;
     unsigned n = count_mask(cnt, sz);
@@ -499,8 +570,9 @@ static inline uint64_t op_shl(CPU *c, uint64_t v, uint64_t cnt, int sz)
     flags_szp(c, r, sz);
     return r;
 }
+#define op_shl(c, ...) op_shl(RECOMP64_FL(c), __VA_ARGS__)
 
-static inline uint64_t op_shr(CPU *c, uint64_t v, uint64_t cnt, int sz)
+static inline uint64_t op_shr(RECOMP64_FLAGS *c, uint64_t v, uint64_t cnt, int sz)
 {
     uint64_t m = size_mask(sz), x = v & m;
     unsigned n = count_mask(cnt, sz);
@@ -511,8 +583,9 @@ static inline uint64_t op_shr(CPU *c, uint64_t v, uint64_t cnt, int sz)
     flags_szp(c, r, sz);
     return r;
 }
+#define op_shr(c, ...) op_shr(RECOMP64_FL(c), __VA_ARGS__)
 
-static inline uint64_t op_sar(CPU *c, uint64_t v, uint64_t cnt, int sz)
+static inline uint64_t op_sar(RECOMP64_FLAGS *c, uint64_t v, uint64_t cnt, int sz)
 {
     uint64_t m = size_mask(sz), x = v & m;
     unsigned n = count_mask(cnt, sz);
@@ -525,9 +598,10 @@ static inline uint64_t op_sar(CPU *c, uint64_t v, uint64_t cnt, int sz)
     flags_szp(c, r, sz);
     return r;
 }
+#define op_sar(c, ...) op_sar(RECOMP64_FL(c), __VA_ARGS__)
 
 /* RCL and RCR: rotate through CF. The count is masked as for the other shifts, then taken modulo width + 1. */
-static inline uint64_t op_rcl(CPU *c, uint64_t v, uint64_t cnt, int sz)
+static inline uint64_t op_rcl(RECOMP64_FLAGS *c, uint64_t v, uint64_t cnt, int sz)
 {
     uint64_t m = size_mask(sz), x = v & m;
     unsigned n0 = count_mask(cnt, sz), bits = 8 * sz, n = n0 % (bits + 1);
@@ -539,8 +613,9 @@ static inline uint64_t op_rcl(CPU *c, uint64_t v, uint64_t cnt, int sz)
     if (n0 == 1) c->of = ((x & sign_bit(sz)) != 0) ^ c->cf;
     return x;
 }
+#define op_rcl(c, ...) op_rcl(RECOMP64_FL(c), __VA_ARGS__)
 
-static inline uint64_t op_rcr(CPU *c, uint64_t v, uint64_t cnt, int sz)
+static inline uint64_t op_rcr(RECOMP64_FLAGS *c, uint64_t v, uint64_t cnt, int sz)
 {
     uint64_t m = size_mask(sz), x = v & m;
     unsigned n0 = count_mask(cnt, sz), bits = 8 * sz, n = n0 % (bits + 1);
@@ -552,8 +627,9 @@ static inline uint64_t op_rcr(CPU *c, uint64_t v, uint64_t cnt, int sz)
     if (n0 == 1) c->of = (((x >> (bits - 1)) ^ (x >> (bits - 2))) & 1) != 0;
     return x;
 }
+#define op_rcr(c, ...) op_rcr(RECOMP64_FL(c), __VA_ARGS__)
 
-static inline uint64_t op_rol(CPU *c, uint64_t v, uint64_t cnt, int sz)
+static inline uint64_t op_rol(RECOMP64_FLAGS *c, uint64_t v, uint64_t cnt, int sz)
 {
     uint64_t m = size_mask(sz), x = v & m;
     unsigned n = count_mask(cnt, sz);
@@ -564,8 +640,9 @@ static inline uint64_t op_rol(CPU *c, uint64_t v, uint64_t cnt, int sz)
     if (n == 1) c->of = ((r & sign_bit(sz)) != 0) ^ c->cf;
     return r;
 }
+#define op_rol(c, ...) op_rol(RECOMP64_FL(c), __VA_ARGS__)
 
-static inline uint64_t op_ror(CPU *c, uint64_t v, uint64_t cnt, int sz)
+static inline uint64_t op_ror(RECOMP64_FLAGS *c, uint64_t v, uint64_t cnt, int sz)
 {
     uint64_t m = size_mask(sz), x = v & m;
     unsigned n = count_mask(cnt, sz);
@@ -576,8 +653,9 @@ static inline uint64_t op_ror(CPU *c, uint64_t v, uint64_t cnt, int sz)
     if (n == 1) c->of = (((r >> (bits - 1)) ^ (r >> (bits - 2))) & 1) != 0;
     return r;
 }
+#define op_ror(c, ...) op_ror(RECOMP64_FL(c), __VA_ARGS__)
 
-static inline uint64_t op_shld(CPU *c, uint64_t d, uint64_t s, uint64_t cnt, int sz)
+static inline uint64_t op_shld(RECOMP64_FLAGS *c, uint64_t d, uint64_t s, uint64_t cnt, int sz)
 {
     uint64_t m = size_mask(sz), x = d & m, y = s & m;
     unsigned n = count_mask(cnt, sz), bits = 8 * sz;
@@ -588,8 +666,9 @@ static inline uint64_t op_shld(CPU *c, uint64_t d, uint64_t s, uint64_t cnt, int
     flags_szp(c, r, sz);
     return r;
 }
+#define op_shld(c, ...) op_shld(RECOMP64_FL(c), __VA_ARGS__)
 
-static inline uint64_t op_shrd(CPU *c, uint64_t d, uint64_t s, uint64_t cnt, int sz)
+static inline uint64_t op_shrd(RECOMP64_FLAGS *c, uint64_t d, uint64_t s, uint64_t cnt, int sz)
 {
     uint64_t m = size_mask(sz), x = d & m, y = s & m;
     unsigned n = count_mask(cnt, sz), bits = 8 * sz;
@@ -600,33 +679,38 @@ static inline uint64_t op_shrd(CPU *c, uint64_t d, uint64_t s, uint64_t cnt, int
     flags_szp(c, r, sz);
     return r;
 }
+#define op_shrd(c, ...) op_shrd(RECOMP64_FL(c), __VA_ARGS__)
 
 /* BT, BTS, BTR, BTC: the bit index is taken modulo the operand width. */
-static inline void op_bt(CPU *c, uint64_t v, uint64_t idx, int sz)
+static inline void op_bt(RECOMP64_FLAGS *c, uint64_t v, uint64_t idx, int sz)
 {
     c->cf = (v >> (idx & (8 * sz - 1))) & 1;
 }
-static inline uint64_t op_bts(CPU *c, uint64_t v, uint64_t idx, int sz)
+#define op_bt(c, ...) op_bt(RECOMP64_FL(c), __VA_ARGS__)
+static inline uint64_t op_bts(RECOMP64_FLAGS *c, uint64_t v, uint64_t idx, int sz)
 {
     uint64_t b = (uint64_t)1 << (idx & (8 * sz - 1));
     c->cf = (v & b) != 0;
     return (v | b) & size_mask(sz);
 }
-static inline uint64_t op_btr(CPU *c, uint64_t v, uint64_t idx, int sz)
+#define op_bts(c, ...) op_bts(RECOMP64_FL(c), __VA_ARGS__)
+static inline uint64_t op_btr(RECOMP64_FLAGS *c, uint64_t v, uint64_t idx, int sz)
 {
     uint64_t b = (uint64_t)1 << (idx & (8 * sz - 1));
     c->cf = (v & b) != 0;
     return (v & ~b) & size_mask(sz);
 }
-static inline uint64_t op_btc(CPU *c, uint64_t v, uint64_t idx, int sz)
+#define op_btr(c, ...) op_btr(RECOMP64_FL(c), __VA_ARGS__)
+static inline uint64_t op_btc(RECOMP64_FLAGS *c, uint64_t v, uint64_t idx, int sz)
 {
     uint64_t b = (uint64_t)1 << (idx & (8 * sz - 1));
     c->cf = (v & b) != 0;
     return (v ^ b) & size_mask(sz);
 }
+#define op_btc(c, ...) op_btc(RECOMP64_FL(c), __VA_ARGS__)
 
 /* BSF and BSR: the index of the lowest or highest set bit; the caller handles a zero source. */
-static inline uint64_t op_bsf(CPU *c, uint64_t dst, uint64_t s, int sz)
+static inline uint64_t op_bsf(RECOMP64_FLAGS *c, uint64_t dst, uint64_t s, int sz)
 {
     uint64_t x = s & size_mask(sz);
     unsigned i = 0;
@@ -635,7 +719,8 @@ static inline uint64_t op_bsf(CPU *c, uint64_t dst, uint64_t s, int sz)
     c->zf = 0;
     return i;
 }
-static inline uint64_t op_bsr(CPU *c, uint64_t dst, uint64_t s, int sz)
+#define op_bsf(c, ...) op_bsf(RECOMP64_FL(c), __VA_ARGS__)
+static inline uint64_t op_bsr(RECOMP64_FLAGS *c, uint64_t dst, uint64_t s, int sz)
 {
     uint64_t x = s & size_mask(sz);
     unsigned i = 8 * sz - 1;
@@ -644,12 +729,14 @@ static inline uint64_t op_bsr(CPU *c, uint64_t dst, uint64_t s, int sz)
     c->zf = 0;
     return i;
 }
+#define op_bsr(c, ...) op_bsr(RECOMP64_FL(c), __VA_ARGS__)
 
 /* Flags the hardware leaves undefined after a zero-source BSF or BSR. */
-static inline void bitscan_undef_flags(CPU *c)
+static inline void bitscan_undef_flags(RECOMP64_FLAGS *c)
 {
     c->cf = 0; c->of = 0; c->sf = 0; c->af = 0; c->pf = 0;
 }
+#define bitscan_undef_flags(c) bitscan_undef_flags(RECOMP64_FL(c))
 
 /* Interlocked operations on a guest address: the LOCK prefix of XADD and CMPXCHG.
  *
@@ -1184,7 +1271,7 @@ static inline uint32_t sse_movmskb_32(const XMM *lo, const XMM *hi)
  * Only the 8-bit element size is implemented: imm8[1:0] = 01 selects the word form, which shares this structure
  * but appears nowhere in these images (every site is the CRT's byte-oriented strchr/strrchr/strspn/strstr), so the
  * lifter turns it into a TODO rather than translating it half-way. */
-static inline uint32_t sse_pcmpistri(CPU *c, XMM a, XMM b, unsigned imm)
+static inline uint32_t sse_pcmpistri(RECOMP64_FLAGS *c, XMM a, XMM b, unsigned imm)
 {
     unsigned res1 = 0, res2, valid, each_past = 0;
     int len1 = 16, len2 = 16, i, j, each = 0, ordered = 0;
@@ -1269,9 +1356,10 @@ static inline uint32_t sse_pcmpistri(CPU *c, XMM a, XMM b, unsigned imm)
     else            { for (i = 0; i < 16; i++)   if (res2 >> i & 1) return (uint32_t)i; }
     return 16;
 }
+#define sse_pcmpistri(c, ...) sse_pcmpistri(RECOMP64_FL(c), __VA_ARGS__)
 
 /* UCOMISS / COMISS / UCOMISD / COMISD: ZF, PF, CF as the hardware sets them; OF, SF, AF cleared. */
-static inline void sse_compare_impl(CPU *c, int unordered, int equal, int less)
+static inline void sse_compare_impl(RECOMP64_FLAGS *c, int unordered, int equal, int less)
 {
     c->of = 0; c->sf = 0; c->af = 0;
     if (unordered) { c->zf = 1; c->pf = 1; c->cf = 1; return; }
@@ -1279,15 +1367,15 @@ static inline void sse_compare_impl(CPU *c, int unordered, int equal, int less)
     c->zf = equal;
     c->cf = less;
 }
-static inline void sse_compare_fs(CPU *c, float a, float b)
+static inline void sse_compare_fs(RECOMP64_FLAGS *c, float a, float b)
 {
     sse_compare_impl(c, a != a || b != b, a == b, a < b);
 }
-static inline void sse_compare_ds(CPU *c, double a, double b)
+static inline void sse_compare_ds(RECOMP64_FLAGS *c, double a, double b)
 {
     sse_compare_impl(c, a != a || b != b, a == b, a < b);
 }
-#define sse_compare(c, a, b) _Generic((a), float: sse_compare_fs, double: sse_compare_ds)((c), (a), (b))
+#define sse_compare(c, a, b) _Generic((a), float: sse_compare_fs, double: sse_compare_ds)(RECOMP64_FL(c), (a), (b))
 
 /* CPUID and XGETBV answer for the same feature set: x87 and SSE state enabled, no AVX state. */
 #define RECOMP_XCR0 0x3ull

@@ -13,7 +13,7 @@
       },
       {
         "path": "reference/pcrecomp/runtime/recomp64_cpu/cpu64.h",
-        "sha256": "d169b3d1e33c8abe308dc73853f675d4f3291962b0f69909a64b09e28ceb18a3"
+        "sha256": "c3f22c9a5ce0aeee330d6435a408aaec44ceb4bc479380b48a91f4cb2ad3a4e5"
       },
       {
         "path": "reference/pcrecomp/tools/__init__.py",
@@ -289,7 +289,7 @@
       },
       {
         "path": "reference/pcrecomp/tools/lift/generate64.py",
-        "sha256": "6b4d696acef000d5dfc90a598e15e9e818ad4bd2012c0eda70769bd02062d43d"
+        "sha256": "ca14003ab46d654f5f213a3aa2946b26ed4a89dc212b0e809afb0aeadbb41b32"
       },
       {
         "path": "reference/pcrecomp/tools/lift/lift16.py",
@@ -313,7 +313,7 @@
       },
       {
         "path": "reference/pcrecomp/tools/lift/lift64_cpu.py",
-        "sha256": "d25208a82f067bea835dad2e35662432547a03e698b5381c3121abd2aba7737c"
+        "sha256": "4adbe4812a9969be1003cbfc533020ea0927d897ff29bf9025b6eaae7c185d4d"
       },
       {
         "path": "reference/pcrecomp/tools/lift/name_lift.py",
@@ -358,6 +358,10 @@
       {
         "path": "reference/pcrecomp/tools/lift/test_lift16_div.py",
         "sha256": "d9500643ac7d19d4e0c2d5ee68bf44a4e0906f95ef2b29cd5764228935c1b42c"
+      },
+      {
+        "path": "reference/pcrecomp/tools/lift/test_local_flags64.py",
+        "sha256": "d6453986f2f989e6b90bbe7326656084bd67884a78eec3d921086a283960460b"
       },
       {
         "path": "reference/pcrecomp/tools/lift/test_lock64.py",
@@ -499,7 +503,7 @@
     "fork": {
       "url": "https://github.com/Plastiquewind/pcrecomp.git",
       "branch": "android-port-fixes",
-      "note": "The vendored files are upstream 904ac31 plus that branch's commits: lift32.py, lift32_sse.py and eh32.py from the first; the x86-64 lifter (lift64_cpu.py, generate64.py, difftest64.py, difftest64.asm, test_lock64.py, test_restrict64.py, test_dead_flags64.py, the fprem64 probe and runtime/recomp64_cpu/cpu64.h) from the commits after it, up to 0af7d18 (flag liveness across bodies). The branch stores those with LF line endings; lift64_cpu.py, generate64.py and cpu64.h keep CRLF here, as pinned."
+      "note": "The vendored files are upstream 904ac31 plus that branch's commits: lift32.py, lift32_sse.py and eh32.py from the first; the x86-64 lifter (lift64_cpu.py, generate64.py, difftest64.py, difftest64.asm, test_lock64.py, test_restrict64.py, test_dead_flags64.py, test_local_flags64.py, the fprem64 probe and runtime/recomp64_cpu/cpu64.h) from the commits after it, up to 8e264ac (flags in locals). The branch stores those with LF line endings; lift64_cpu.py, generate64.py and cpu64.h keep CRLF here, as pinned."
     }
   },
   "checked_lifter": {
